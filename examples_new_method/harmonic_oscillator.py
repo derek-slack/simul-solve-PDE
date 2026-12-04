@@ -8,7 +8,7 @@ import matplotlib.pyplot as plt
 jax.config.update("jax_enable_x64", True)
 
 from src_old.generateData import Underdamped_Oscillator
-from src.PhysicalNetwork import *
+from simul_solve.PhysicalNetwork import *
 
 # Initialize data
 

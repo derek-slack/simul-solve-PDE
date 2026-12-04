@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "simul-solve"
+version = "0.1.0"
+description = "Simultaneous state and parameter estimation for PDEs by direct collocation"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+dependencies = ["jax", "optax", "sympy", "numpy"]
+
+[project.optional-dependencies]
+forward = ["diffrax"]
+test = ["pytest", "diffrax"]
+examples = ["matplotlib", "scipy", "diffrax"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

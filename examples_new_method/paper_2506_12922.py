@@ -20,7 +20,7 @@ What the paper does not state, and what is chosen here (all can be changed on th
     exact solution of the printed PDE with the same amplitude 0.05 and wavenumber 0.00625:
         u = 0.05 + 0.0070876 tanh(0.00625 (x + 0.0881818 t)),  v = 0.0590909 + 0.0083763 tanh(same)
 
-Usage (from the repository root):
+Usage (simul_solve installed, e.g. pip install -e .):
   python examples_new_method/paper_2506_12922.py --example 1
   python examples_new_method/paper_2506_12922.py --example all --maxiter 50000
   python examples_new_method/paper_2506_12922.py --example 2 --ex2 consistent --nx 81 --nt 201
@@ -37,9 +37,8 @@ import jax
 jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp  # noqa: E402
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from src.PhysicalNetwork import Network, Mesh, Solver  # noqa: E402
-from src.boundary import Dirichlet  # noqa: E402
+from simul_solve import Network, Mesh, Solver  # noqa: E402
+from simul_solve.boundary import Dirichlet  # noqa: E402
 
 # ------------------------------------------------------------------------------------------- paper's numbers
 # Table 5.1 (Example 1): t -> (u Linf, u L2, v Linf, v L2)
@@ -181,7 +180,7 @@ def run(ex, args):
     # initial guess: the initial condition repeated in time (no forward solve), as a PINN starts from scratch
     X0 = {n: np.repeat(exact_on_grid(P, n, 0.0, dims, coords)[None], len(t_nodes), axis=0) for n in names}
     if args.init == "forward":
-        from src.forward import ForwardSolver
+        from simul_solve.forward import ForwardSolver
         X0 = ForwardSolver(net).solve({})
     x0 = net._vec_to_flat(X0, {})
 
@@ -199,7 +198,7 @@ def run(ex, args):
 
     Xf = None
     if not args.no_forward:
-        from src.forward import ForwardSolver
+        from simul_solve.forward import ForwardSolver
         t1 = time.time()
         Xf = ForwardSolver(net).solve({})
         print(f"forward method-of-lines reference (same spatial grid): {time.time() - t1:.1f} s")

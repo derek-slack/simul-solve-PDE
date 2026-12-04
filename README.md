@@ -19,16 +19,33 @@ Everything is JAX, and the fit runs inside `jax.lax.while_loop` with optax L-BFG
 `Network` holds the physics (states, parameters, equations, conditions, data). `Mesh` holds the discretization:
 physics grids, each state's data grid, and the interpolation between them.
 
-A forward solver (`src/forward.py`, diffrax) integrates the same equations by the method of lines. It gives initial
+A forward solver (`simul_solve.forward`, diffrax) integrates the same equations by the method of lines. It gives initial
 guesses for the collocation and can be differentiated through for single-shooting fits.
+
+## Installation
+
+From GitHub (no PyPI release yet):
+
+```
+pip install "simul-solve[forward] @ git+https://github.com/derek-slack/simul-solve-PDE"
+```
+
+or, for development, from a local checkout (edits take effect without reinstalling):
+
+```
+pip install -e ".[forward]"
+```
+
+Dependencies are jax, optax, sympy and numpy. The extra `forward` adds diffrax for the forward solver; `test` adds
+pytest; `examples` adds matplotlib and scipy. For a GPU, install the CUDA build of jax first.
 
 ## Defining a problem
 
 ```python
-from src.PhysicalNetwork import Network, Mesh, Solver
-from src.boundary import Dirichlet, Neumann, Periodic
-from src import transforms as tr
-from src.forward import ForwardSolver
+from simul_solve import Network, Mesh, Solver
+from simul_solve.boundary import Dirichlet, Neumann, Periodic
+from simul_solve import transforms as tr
+from simul_solve.forward import ForwardSolver
 
 net = Network()
 net.create_states(
@@ -133,7 +150,6 @@ converged; large `d_weight`/`p_weight` ratios make the problem harder for L-BFGS
 ## Tests
 
 ```
-python -m pytest tests -q
+pip install -e ".[test]"
+python -m pytest -q
 ```
-
-Requires jax, optax, sympy and pytest; the forward solver also needs diffrax.
