@@ -1,18 +1,9 @@
-import timeit
 import jax
-import jax.numpy as jnp
-import matplotlib
-matplotlib.use('Tkagg')
-import matplotlib.pyplot as plt
 import numpy as np
-import optax
 jax.config.update("jax_enable_x64", True)
 
-import jax
 import jax.numpy as jnp
-import jax.random as jrd
 
-import optax.tree
 class Underdamped_Oscillator():
     def __init__(self,m, mu, k):
         self.m = m

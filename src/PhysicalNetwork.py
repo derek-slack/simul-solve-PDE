@@ -1,307 +1,450 @@
-import jax
-import jax.numpy as jnp
+"""Simultaneous state and parameter estimation for PDEs by direct collocation.
+
+The states on a space-time grid and the parameters are all decision variables. The objective is
+
+    p_weight * physics  +  d_weight * data  +  bc_weight * boundary  +  ic_weight * initial
+
+* physics: collocation defects in time (Hermite-Simpson or trapezoid) of dX/dt = f(t, X, theta, inputs). Spatial
+  derivatives in f are central differences whose end values come from boundary conditions (boundary.py).
+* data: measured states on their own data grid, interpolated from the physics grid in every dimension by the Mesh
+  (data need not sit on physics nodes); and/or observation functions of the states at arbitrary times
+* boundary: the residual u - g at Dirichlet boundary nodes, which replace those nodes' defects
+* initial: the residual X(t0) - X0(theta, inputs), if an initial condition is set
+
+Network holds the physics (states, parameters, equations, conditions, data); Mesh holds the discretization (physics
+and data grids, interpolation). Equations are sympy expressions or JAX callables f(t, X, theta, inputs, ops).
+"""
+
+import inspect
 import warnings
-from sympy.utilities.lambdify import lambdify
 from collections import Counter
 
+import jax
+import jax.numpy as jnp
+import numpy as np
 import sympy as sp
+from sympy.utilities.lambdify import lambdify
+
+try:  # imported as src.PhysicalNetwork
+    from . import transforms as _tr
+    from .boundary import Extrapolate, as_pair, central_difference
+except ImportError:  # imported as a top-level module with src on the path
+    import transforms as _tr
+    from boundary import Extrapolate, as_pair, central_difference
 
 
+# --------------------------------------------------------------------------------------------------------- inputs
+class Inputs:
+    """External inputs as functions of time: JAX callables u(t), or (t_samples, values) interpolated linearly."""
+
+    def __init__(self, spec=None):
+        self._spec = {}
+        for name, value in (spec or {}).items():
+            self.add(name, value)
+
+    def add(self, name, value):
+        if callable(value):
+            self._spec[name] = value
+        else:
+            ts, vs = (jnp.asarray(v, dtype=float) for v in value)
+            if ts.ndim != 1 or ts.shape != vs.shape:
+                raise ValueError(f"input '{name}': samples must be 1-D arrays of equal length")
+            self._spec[name] = (lambda t, ts=ts, vs=vs: jnp.interp(t, ts, vs))
+
+    def at(self, t):
+        return {name: fn(t) for name, fn in self._spec.items()}
+
+
+# ------------------------------------------------------------------------------------------------------ operators
+class Ops:
+    """Spatial derivatives at a set of times, for callable equations and observations.
+
+    ``ops.d(array, 'zz', like='U')`` differentiates any array laid out like state 'U', with U's boundary conditions
+    unless ``bc={'z': (left, right)}`` overrides them. A derivative of a function of the state, e.g.
+    d^2 phi(U)/dz^2, needs its own conditions: a condition on U is not a condition on phi(U).
+    """
+
+    def __init__(self, network, t, theta, inputs):
+        self.net, self.t, self.theta, self.inputs = network, t, theta, inputs
+
+    def d(self, array, dims, like=None, bc=None):
+        state = self.net._state_for(dims, like)
+        bc = bc or {}
+        out = array
+        for dim, order in Counter(dims).items():
+            axis = state.axes_map[dim]
+            left, right = as_pair(bc[dim]) if dim in bc else state.bc[dim]
+            h = self.net.mesh.grid[dim]["spacing"]
+            a = jnp.moveaxis(out, axis, -1)
+            lg = left.ghost(a, "left", h, self.t, self.theta, self.inputs)
+            rg = right.ghost(a, "right", h, self.t, self.theta, self.inputs)
+            out = jnp.moveaxis(central_difference(a, order, h, lg, rg), -1, axis)
+        return out
+
+
+# -------------------------------------------------------------------------------------------------------- network
 class Network:
-    def __init__(self, options_dict):
+    def __init__(self, options_dict=None):
         self.parameters = {}
+        self.transforms = {}
+        self.constants = {}
+        self.constant_symbols = {}
+        self.input_symbols = {}
+        self.inputs = Inputs()
+        self.observations = []
+        self.initial_conditions = {}
         self.operators = {}
         self.states_map = None
-        self._set_options(options_dict)
+        self.mesh = None
+        self.p_weight, self.d_weight, self.bc_weight, self.ic_weight = 1.0, 1.0, 1.0, 1.0
+        self._set_options(options_dict or {})
 
     def _set_options(self, options_dict):
-        default = {'atol':1e-6, 'Num PLP':100, 'Num DLP':10, 'Solver':'l-bfgs'}
-        self.options = default.update(options_dict)
-        self.dt_physics = options_dict['dt']
+        options = {"atol": 1e-6, "Num PLP": 100, "Num DLP": 10, "Solver": "l-bfgs"}
+        options.update(options_dict)
+        self.options = options
+        self.dt_physics = options.get("dt")
 
-
+    # ---------------------------------------------------------------- states, parameters, constants, inputs
     def create_states(self, name, dimensions_list, min_max, state_options=None, dim_options=None):
+        """min_max[i][d]: {'Physics Min Max': [lo, hi], 'Data Min Max': [lo, hi]} or a plain [lo, hi] (physics only).
 
-        if hasattr(self, 'states'):
+        dim_options: per state, a list of per-dimension dicts ({'Num PLP': ..., 'Num DLP': ...}); a flat list of
+        per-dimension dicts shared by every state is also accepted.
+        """
+        if hasattr(self, "states"):
             warnings.warn("State vectors already created, new states will be appended to the existing vector")
-            print(f'State vector: {self.states}')
-            states = self.states
-            states_map = self.states_map
-            states_ind = len(states_map)
+            states, states_map = self.states, self.states_map
         else:
-            states = {}
-            states_map = {}
-            states_ind = 0
+            states, states_map = {}, {}
+        start = len(states_map)
+        state_options = state_options or [{} for _ in name]
+        shared = dim_options is not None and len(dim_options) > 0 and isinstance(dim_options[0], dict)
         for i, st in enumerate(name):
-            states[st] = StateVariable(st, dimensions_list[i], min_max[i], state_options[i], dim_options)
-            states_map.update({st: states_ind+i})
+            if dimensions_list[i][0] != "t":
+                raise ValueError(f"state '{st}': the first dimension must be time 't'")
+            opts = dim_options if shared else (dim_options[i] if dim_options is not None else None)
+            states[st] = StateVariable(st, dimensions_list[i], min_max[i], state_options[i], opts)
+            states_map[st] = start + i
+        self.states, self.states_map = states, states_map
 
-        self.states = states
-        self.states_map = states_map
-
-    def create_parameters(self, names):
+    def create_parameters(self, names, transforms=None):
+        """Parameters to estimate. ``transforms`` maps a name to a Transform, 'log', 'logit' or ('bounded', lo, hi)."""
+        transforms = transforms or {}
         for name in names:
+            if name in self.constants:
+                raise ValueError(f"'{name}' is already a constant")
             self.parameters[name] = sp.Symbol(name)
+            self.transforms[name] = _tr.make(transforms.get(name))
 
+    def set_constants(self, values):
+        """Known quantities: available to equations by name (and as sympy symbols) but not optimized."""
+        for name, value in values.items():
+            if name in self.parameters:
+                raise ValueError(f"'{name}' is already a parameter to estimate")
+            self.constants[name] = value
+            self.constant_symbols[name] = sp.Symbol(name)
+
+    def set_inputs(self, spec):
+        """External inputs by name: callables of t or (t_samples, values). In sympy equations use
+        ``model.input_symbols[name]``."""
+        for name, value in spec.items():
+            self.inputs.add(name, value)
+            self.input_symbols[name] = sp.Symbol(name)
+
+    def set_boundary_condition(self, state, dim, bc):
+        """bc: one BoundaryCondition for both ends, or a (left, right) pair."""
+        st = self.states[state]
+        if dim not in st.axes_map or dim == "t":
+            raise ValueError(f"state '{state}' has no spatial dimension '{dim}'")
+        st.bc[dim] = as_pair(bc)
+
+    def set_initial_condition(self, state, value):
+        """X(t0): an array of the spatial shape, or a callable ``X0(theta, inputs)``."""
+        self.initial_conditions[state] = value
+
+    def add_observation(self, name, fn, t_data, data, weight=1.0, sigma=1.0):
+        """Data that are a function of the states: ``fn(t, X, theta, inputs, ops)`` shaped like ``data``.
+
+        X holds each state at ``t_data`` (time axis first), from the cubic Hermite polynomial through the nodes.
+        """
+        self.observations.append({"name": name, "fn": fn, "t": jnp.asarray(t_data, dtype=float),
+                                  "data": jnp.asarray(data, dtype=float), "weight": float(weight), "sigma": sigma})
+
+    # --------------------------------------------------------------------------------------------- grid
     def set_grid(self):
-        grid_dict = {}
-        for key, state in self.states.items():
-            for name, dim in state.dimensions.items():
-                grid_dict.update({dim:{'n':dim.options['Num PLP'],'spacing':(dim.options['Min Max'][1]-dim.options['Min Max'][0])/dim.options['Num PLP']}})
-        self.grid = grid_dict
-        self._create_derivative_operators()
+        """Shorthand for a regular Mesh built from this network."""
+        Mesh({"spacing": "Regular"}).build_from_network(self)
 
     def _create_derivative_operators(self):
-        for dim, props in self.grid.items():
-            n = props['n']
-            dx = props['spacing']
-            if dim.name is not 't':
+        """Kept for existing scripts: derivatives are now taken from the boundary conditions when evaluated."""
+        if self.mesh is None:
+            raise RuntimeError("build a Mesh first (Mesh(...).build_from_network(network))")
 
-                # 1st Order (Central Difference)
-                D1 = jnp.zeros((n, n))
-                for i in range(1, n - 1):
-                    D1 = D1.at[i, i - 1].set(-1 / (2 * dx))
-                    D1 = D1.at[i, i + 1].set(1 / (2 * dx))
+    def _require_mesh(self):
+        if self.mesh is None:
+            raise RuntimeError("no mesh: call Mesh(...).build_from_network(network) or network.set_grid()")
+        return self.mesh
 
-                # Boundaries (one-sided differences)
-                D1 = D1.at[0, 0].set(-3 / (2 * dx))
-                D1 = D1.at[0, 1].set(4 / (2 * dx))
-                D1 = D1.at[0, 2].set(-1 / (2 * dx))
+    @property
+    def coords(self):
+        """Physics coordinates of the spatial dimensions, from the mesh."""
+        return {d: c for d, c in self._require_mesh().spacing_physics.items() if d != "t"}
 
-                D1 = D1.at[-1, -3].set(1 / (2 * dx))
-                D1 = D1.at[-1, -2].set(-4 / (2 * dx))
-                D1 = D1.at[-1, -1].set(3 / (2 * dx))
+    @property
+    def t_nodes(self):
+        return self._require_mesh().t_nodes
 
-                # 2nd Order (Central Difference)
-                D2 = jnp.zeros((n, n))
-                for i in range(1, n - 1):
-                    D2 = D2.at[i, i - 1].set(1 / (dx ** 2))
-                    D2 = D2.at[i, i].set(-2 / (dx ** 2))
-                    D2 = D2.at[i, i + 1].set(1 / (dx ** 2))
+    @property
+    def dt_nodes(self):
+        return self._require_mesh().dt_nodes
 
-                # 2nd Order Boundary conditions,
-                D2 = D2.at[0, 0].set(-2 / (dx ** 2))
-                D2 = D2.at[0, 1].set(1 / (dx ** 2))
+    def _check_dt(self):
+        if self.dt_physics is None:
+            return
+        dt = np.diff(np.asarray(self.t_nodes))
+        if not np.allclose(dt, self.dt_physics, rtol=1e-9):
+            warnings.warn(f"option 'dt' = {self.dt_physics:g} disagrees with the mesh time spacing "
+                          f"({dt.min():g} to {dt.max():g}); the mesh spacing is used")
 
-                D2 = D2.at[-1, -2].set(1 / (dx ** 2))
-                D2 = D2.at[-1, -1].set(-2 / (dx ** 2))
+    def _state_for(self, dims, like):
+        if like is not None:
+            return self.states[like]
+        cands = [s for s in self.states.values() if all(d in s.axes_map for d in dims)]
+        if len(cands) != 1:
+            raise ValueError(f"ops.d: say which state the array is laid out like (like=...); candidates "
+                             f"{[s.name for s in cands]}")
+        return cands[0]
 
-                self.operators[dim.name] = {1: D1, 2: D2}
-
-                print(f"Created derivative operators for '{dim}': {n}x{n} matrices")
-
-    def _apply_finite_difference(self, state_array, deriv_key, axes_map):
-        deriv_counts = Counter(deriv_key)
-        out_array = state_array
-
-        for dim_name, order in deriv_counts.items():
-            target_axis = axes_map[dim_name]
-            D_matrix = self.operators[dim_name][order]
-
-            out_array = jnp.moveaxis(out_array, target_axis, -1)
-
-            out_array = out_array @ D_matrix.T
-            out_array = jnp.moveaxis(out_array, -1, target_axis)
-
-        return out_array
-
+    # ----------------------------------------------------------------------------------------- equations
     def set_physics_equation(self, state, equation_callable):
-        sym_expr = equation_callable()
-
-        ordered_syms = sorted(list(sym_expr.free_symbols), key=lambda s: s.name)
-        raw_jax_func = lambdify(ordered_syms, sym_expr, modules="jax")
-
-        def physics_loss_wrapper(X_dict, theta):
-            args_dict = {}
-
-            for state_name, state_array in X_dict.items():
-                args_dict[state_name] = state_array
-            for param_name in self.parameters.keys():
-                args_dict[param_name] = theta[param_name]
-
-            for sym in ordered_syms:
-                if "_d_" in sym.name:
-                    base_state, deriv_key = sym.name.split("_d_")
-                    state_array = args_dict[base_state]
-                    axes_map = self.states[base_state].axes_map
-
-                    args_dict[sym.name] = self._apply_finite_difference(
-                        state_array, deriv_key, axes_map
-                    )
-
-            ordered_args = [args_dict[sym.name] for sym in ordered_syms]
-            return raw_jax_func(*ordered_args)
-
-        self.states[state].physics_equation = physics_loss_wrapper
-
-    def solve_physics_all(self, X, theta):
-        state_sol = {}
-        for name, state in self.states.items():
-            state_sol.update({name:state.physics_equation(X, theta)})
-        return state_sol
-
-    def discretize(self,method='Hermite-Simpson'):
-        if method == 'Hermite-Simpson':
-            def physics_loss(X, theta):
-
-                X_mid_dict = {}
-                X_k_dict = {}
-                X_k_1_dict = {}
-                X_dot_k_dict = {}
-                X_dot_k_1_dict = {}
-
-                X_dot = self.solve_physics_all(X, theta)
-
-                for state in X.keys():
-                    X_k = X[state][1:, ...]
-                    X_k_1 = X[state][0:-1,...]
-
-                    X_dot_k = X_dot[state][1:,...]
-                    X_dot_k_1 = X_dot[state][0:-1,...]
-
-                    X_k_dict.update({state: X_k})
-                    X_k_1_dict.update({state: X_k_1})
-
-                    X_dot_k_dict.update({state: X_dot_k})
-                    X_dot_k_1_dict.update({state: X_dot_k_1})
-
-                    X_mid = 0.5 * (X_k + X_k_1) + (self.dt_physics / 8.0) * (X_dot_k_1 - X_dot_k)
-
-                    X_mid_dict.update({state: X_mid})
-                X_dot_mid = self.solve_physics_all(X_mid_dict, theta)
-
-                total_physics_loss = 0.0
-
-                for state_name in X.keys():
-                    # Retrieve the pieces
-                    X_k = X_k_dict[state_name]
-                    X_k_1 = X_k_1_dict[state_name]
-                    X_dot_k = X_dot_k_dict[state_name]
-                    X_dot_k_1 = X_dot_k_1_dict[state_name]
-
-                    defect = (X_k - X_k_1) - (self.dt_physics / 6.0) * (X_dot_k + 4.0 * X_dot_mid[state_name] + X_dot_k_1)
-
-                    total_physics_loss += jnp.sum(jnp.square(defect))
-
-                return total_physics_loss
-
+        """A no-argument callable returning a sympy expression, or a JAX callable ``f(t, X, theta, inputs, ops)``
+        returning dX/dt for this state on the grid."""
+        n_args = sum(1 for p in inspect.signature(equation_callable).parameters.values()  # required ones only
+                     if p.default is inspect.Parameter.empty
+                     and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD))
+        if n_args == 0:
+            self.states[state].physics_equation = self._wrap_sympy(state, equation_callable())
+        elif n_args == 5:
+            self.states[state].physics_equation = equation_callable
         else:
-            raise NotImplementedError
+            raise ValueError("an equation takes no arguments (sympy) or (t, X, theta, inputs, ops)")
+
+    def _wrap_sympy(self, state, sym_expr):
+        sym_expr = sp.sympify(sym_expr)
+        ordered = sorted(sym_expr.free_symbols, key=lambda s: s.name)
+        raw = lambdify(ordered, sym_expr, modules="jax")
+
+        def wrapper(t, X, theta, inputs, ops):
+            args = dict(X)
+            args.update(theta)
+            nd = X[state].ndim
+            for name, value in inputs.items():  # one value per time, broadcast over space
+                v = jnp.asarray(value)
+                args[name] = v.reshape(v.shape + (1,) * (nd - v.ndim)) if v.ndim >= 1 else v
+            for sym in ordered:
+                if "_d_" in sym.name:
+                    base, key = sym.name.split("_d_")
+                    args[sym.name] = ops.d(X[base], key, like=base)
+            return jnp.broadcast_to(raw(*[args[s.name] for s in ordered]), X[state].shape)
+
+        return wrapper
+
+    def _theta_full(self, theta):
+        full = dict(self.constants)
+        full.update(theta)
+        return full
+
+    def node_rhs(self, t, X, theta):
+        """dX/dt for every state at times t (each X array has len(t) on its time axis)."""
+        inputs = self.inputs.at(t)
+        ops = Ops(self, t, theta, inputs)
+        return {name: st.physics_equation(t, X, theta, inputs, ops) for name, st in self.states.items()}
+
+    def solve_physics_all(self, X, theta, t=None):
+        return self.node_rhs(self.t_nodes if t is None else t, X, self._theta_full(theta))
+
+    # ------------------------------------------------------------------------------------ discretisation
+    def discretize(self, method="Hermite-Simpson"):
+        """Collocation in time. The mesh may be built before or after; it is read when the loss is evaluated."""
+        if method not in ("Hermite-Simpson", "trapezoid"):
+            raise NotImplementedError(f"unknown method '{method}'")
+        self.method = method
+
+        def physics_loss(X, theta, Xdot=None):
+            t, dt_nodes = self.t_nodes, self.dt_nodes
+            Xdot = self.node_rhs(t, X, theta) if Xdot is None else Xdot
+            if method == "Hermite-Simpson":
+                tm = 0.5 * (t[1:] + t[:-1])
+                Xm = {s: 0.5 * (x[1:] + x[:-1]) + _bcast(dt_nodes, x[1:]) / 8.0 * (Xdot[s][:-1] - Xdot[s][1:])
+                      for s, x in X.items()}
+                Xdot_m = self.node_rhs(tm, Xm, theta)
+            total = 0.0
+            for s, x in X.items():
+                dt = _bcast(dt_nodes, x[1:])
+                if method == "Hermite-Simpson":
+                    defect = (x[1:] - x[:-1]) - dt / 6.0 * (Xdot[s][:-1] + 4.0 * Xdot_m[s] + Xdot[s][1:])
+                else:
+                    defect = (x[1:] - x[:-1]) - dt / 2.0 * (Xdot[s][:-1] + Xdot[s][1:])
+                mask = self.states[s].dirichlet_mask()
+                if mask is not None:
+                    defect = defect * (1.0 - mask)
+                total = total + jnp.sum(jnp.square(defect))
+            return total
+
         self.physics_error = physics_loss
 
-    def _flat_to_vec(self, x):
-        X = {}
-        ind = 0
-        theta = {}
-        for sym in self.parameters.keys():
-            theta.update({sym: x[ind]})
-            ind = ind + 1
+    # ------------------------------------------------------------------------------- other loss terms
+    def boundary_error(self, X, theta):
+        t = self.t_nodes
+        inputs = self.inputs.at(t)
+        total = 0.0
+        for s, st in self.states.items():
+            for dim, (left, right) in st.bc.items():
+                a = jnp.moveaxis(X[s], st.axes_map[dim], -1)
+                for side, cond in (("left", left), ("right", right)):
+                    if cond.is_dirichlet:
+                        node = a[..., 0:1] if side == "left" else a[..., -1:]
+                        total = total + jnp.sum(jnp.square(node - cond.boundary_value(a, t, theta, inputs)))
+        return total
 
-        for sym, state in self.states.items():
-            n_points = state.n_points
-            x_state = x[ind:ind+n_points]
-            X_state = jnp.reshape(x_state, state.grid_shape)
-            X.update({sym: X_state})
-
-            ind += n_points
-        return X, theta
+    def initial_error(self, X, theta):
+        total = 0.0
+        if not self.initial_conditions:
+            return total
+        inputs0 = self.inputs.at(self.t_nodes[:1])
+        for s, value in self.initial_conditions.items():
+            x0 = value(theta, inputs0) if callable(value) else jnp.asarray(value)
+            total = total + jnp.sum(jnp.square(X[s][0] - x0))
+        return total
 
     def data_error(self, X_dict, data_dict):
+        """Measured states on each state's data grid, interpolated from the physics grid by the mesh.
 
+        A state whose dimensions have no 'Data Min Max' uses the original convention: data at its first 'Num DLP'
+        time nodes.
+        """
+        mesh = self._require_mesh()
         data_loss = 0.0
-
-        for state_name, true_data in data_dict.items():
-
-            n_dlp = self.states[state_name].options['Num DLP']
-
-            if n_dlp == 0:
+        for state_name, true_data in (data_dict or {}).items():
+            state = self.states[state_name]
+            if state.options.get("Num DLP", 0) == 0:
                 continue
-
-            predicted_slice = X_dict[state_name][:n_dlp, ...]
-
-
-            if predicted_slice.shape != true_data.shape:
-                raise ValueError(
-                    f"Shape mismatch in data_error for state '{state_name}'. "
-                    f"Predicted slice has shape {predicted_slice.shape}, "
-                    f"but training data has shape {true_data.shape}."
-                )
-
-
-            data_loss += jnp.sum(jnp.square(predicted_slice - true_data))
-
+            true_data = jnp.asarray(true_data)
+            if mesh.has_data_grid(state_name):
+                predicted = mesh.interpolate(state_name, X_dict[state_name])
+            else:
+                predicted = X_dict[state_name][:state.options["Num DLP"], ...]
+            if predicted.shape != true_data.shape:
+                raise ValueError(f"Shape mismatch in data_error for state '{state_name}': predicted "
+                                 f"{predicted.shape}, data {true_data.shape}")
+            data_loss += jnp.sum(jnp.square(predicted - true_data))
         return data_loss
 
+    def states_at(self, t_query, X, Xdot):
+        """States at arbitrary times inside the grid, by the cubic Hermite polynomial through the nodes."""
+        t = self.t_nodes
+        k = jnp.clip(jnp.searchsorted(t, t_query, side="right") - 1, 0, t.shape[0] - 2)
+        h = t[k + 1] - t[k]
+        s = (t_query - t[k]) / h
+        h00, h10 = 2 * s ** 3 - 3 * s ** 2 + 1, s ** 3 - 2 * s ** 2 + s
+        h01, h11 = -2 * s ** 3 + 3 * s ** 2, s ** 3 - s ** 2
+        out = {}
+        for name, x in X.items():
+            b = lambda v: _bcast(v, x[k])
+            out[name] = (b(h00) * x[k] + b(h10 * h) * Xdot[name][k] + b(h01) * x[k + 1]
+                         + b(h11 * h) * Xdot[name][k + 1])
+        return out
 
-    def obj_func(self, x, data):
+    def observation_error(self, X, theta, Xdot):
+        total = 0.0
+        for ob in self.observations:
+            t = ob["t"]
+            inputs = self.inputs.at(t)
+            pred = ob["fn"](t, self.states_at(t, X, Xdot), theta, inputs, Ops(self, t, theta, inputs))
+            total = total + ob["weight"] * jnp.sum(jnp.square((pred - ob["data"]) / ob["sigma"]))
+        return total
 
-        state_vecs, theta = self._flat_to_vec(x)
-        physics_loss = self.physics_error(state_vecs,theta)
-        data_loss = self.data_error(state_vecs,data)
+    def loss_terms(self, x, data=None):
+        X, theta = self._flat_to_vec(x)
+        theta = self._theta_full(theta)
+        Xdot = self.node_rhs(self.t_nodes, X, theta)
+        return {
+            "physics": self.physics_error(X, theta, Xdot),
+            "data": self.data_error(X, data) + self.observation_error(X, theta, Xdot),
+            "boundary": self.boundary_error(X, theta),
+            "initial": self.initial_error(X, theta),
+        }
 
-        return self.p_weight*physics_loss + self.d_weight*data_loss
+    def obj_func(self, x, data=None):
+        L = self.loss_terms(x, data)
+        return (self.p_weight * L["physics"] + self.d_weight * L["data"] + self.bc_weight * L["boundary"]
+                + self.ic_weight * L["initial"])
+
+    # --------------------------------------------------------------------------------- packing
+    def _flat_to_vec(self, x):
+        """Decision vector -> (states, parameters in physical units). Parameters come first, then the states."""
+        theta, ind = {}, 0
+        for name in self.parameters:
+            theta[name] = self.transforms[name].forward(x[ind])
+            ind += 1
+        X = {}
+        for name, state in self.states.items():
+            X[name] = jnp.reshape(x[ind:ind + state.n_points], state.grid_shape)
+            ind += state.n_points
+        return X, theta
 
     def _vec_to_flat(self, X, theta):
-        x_parts = []
+        parts = [jnp.reshape(self.transforms[n].inverse(jnp.asarray(theta[n], dtype=float)), (1,))
+                 for n in self.parameters]
+        parts += [jnp.ravel(jnp.asarray(X[name], dtype=float)) for name in self.states]
+        return jnp.concatenate(parts)
 
-        for param_name in self.parameters.keys():
-            x_parts.append(theta[param_name])
 
-        for state_name, state in self.states.items():
-            state_array = X[state_name]
-            x_parts.extend(state_array.flatten())
-
-        return jnp.array(x_parts)
-
+def _bcast(v, like):
+    """Reshape a per-time vector to broadcast against an array whose first axis is time."""
+    v = jnp.asarray(v)
+    return v.reshape(v.shape + (1,) * (like.ndim - v.ndim))
 
 
 class StateVariable:
     def __init__(self, name, dimensions, min_max, state_options, dim_options):
         self.name = name
-
-        self.axes_map = {dim:i for i, dim in enumerate(dimensions)}
-        self.dimensions = self._set_dimensions(dimensions, dim_options, min_max)
-        self._process_dimensions()
-
+        self.axes_map = {dim: i for i, dim in enumerate(dimensions)}
+        dim_options = dim_options or [{} for _ in dimensions]
+        self.dimensions = {d: StateDimension(d, i, dim_options[i], min_max[i]) for i, d in enumerate(dimensions)}
+        self.grid_shape = tuple(dim.options["Num PLP"] for dim in self.dimensions.values())
+        self.n_points = int(np.prod(self.grid_shape))
         self.sym = sp.Symbol(name)
         self.derivative = DerivativeAccessor(name, self.dimensions)
         self.min_max = min_max
+        self.bc = {d: (Extrapolate(), Extrapolate()) for d in dimensions if d != "t"}
+        self.options = dict(state_options or {})
 
-        self._set_options(state_options)
-
-    def _set_options(self, options_dict):
-        self.options = {}
-        self.options.update(options_dict)
-
-    def _set_dimensions(self, dimensions_str, dim_options, min_max):
-        dimensions = {}
-        for i, name in enumerate(dimensions_str):
-            dimensions.update({name: StateDimension(name,i,dim_options[i], min_max[i])})
-        return dimensions
-
-    def _process_dimensions(self):
-        n = 1
-        grid_shape = []
-        for dim in self.dimensions.values():
-            n_dim = dim.options['Num PLP']
-            n = n*n_dim
-            grid_shape.append(n_dim)
-        self.grid_shape = tuple(grid_shape)
-        self.n_points = n
+    def dirichlet_mask(self):
+        """1 at Dirichlet boundary nodes (spatial shape, broadcast over time), else None."""
+        spatial = self.grid_shape[1:]
+        if not spatial:
+            return None
+        mask = np.zeros(spatial)
+        any_d = False
+        for dim, (left, right) in self.bc.items():
+            idx = [slice(None)] * len(spatial)
+            for pos, cond in ((0, left), (-1, right)):
+                if cond.is_dirichlet:
+                    idx[self.axes_map[dim] - 1] = pos
+                    mask[tuple(idx)] = 1.0
+                    any_d = True
+        return jnp.asarray(mask) if any_d else None
 
     def __neg__(self): return -self.sym
-
     def __add__(self, other): return self.sym + other
-
     def __radd__(self, other): return other + self.sym
-
     def __sub__(self, other): return self.sym - other
-
     def __rsub__(self, other): return other - self.sym
-
     def __mul__(self, other): return self.sym * other
-
     def __rmul__(self, other): return other * self.sym
+
 
 class DerivativeAccessor:
     def __init__(self, state_name, dimensions):
@@ -310,69 +453,184 @@ class DerivativeAccessor:
 
     def __getitem__(self, key):
         for dim in key:
-            if dim not in self.valid_dims:
-                raise ValueError(f"Dimension '{dim}' not valid. Valid: {self.valid_dims}")
-        key = "".join(sorted(key))
-        return sp.Symbol(f"{self.state_name}_d_{key}")
+            if dim not in self.valid_dims or dim == "t":
+                raise ValueError(f"Dimension '{dim}' not valid. Valid: {list(self.valid_dims)}")
+        return sp.Symbol(f"{self.state_name}_d_{''.join(sorted(key))}")
+
 
 class StateDimension:
     def __init__(self, name, axes_map, dim_options, min_max):
         self.name = name
         self.axes_map = axes_map
+        self.options = {"Num PLP": 100, "Num DLP": 10}
+        self.options.update(dim_options or {})
+        if isinstance(min_max, dict):
+            self.domain = {"Physics Min Max": list(min_max["Physics Min Max"]),
+                           "Data Min Max": list(min_max["Data Min Max"]) if "Data Min Max" in min_max else None}
+        else:  # plain [lo, hi]: physics range only (data, if any, at the first time nodes)
+            self.domain = {"Physics Min Max": list(min_max), "Data Min Max": None}
 
-        self.options = {}
-        self._set_options(dim_options, min_max)
 
-    def _set_options(self, options_dict, min_max):
-        self.options = {'Num PLP': 100, 'Num DLP': 10,'Min Max':min_max}
-        self.options.update(options_dict)
+# ----------------------------------------------------------------------------------------------------------- mesh
+class Mesh:
+    """Physics and data grids of a network, and the interpolation from one to the other.
 
-class Solver:
-    def __init__(self, network: Network,solver, solver_options={}):
-        self._set_options(solver_options)
-        if solver == 'l-bfgs':
-            import optax
-            import optax.tree
+    spacing 'Regular': linspace over each dimension's 'Physics Min Max' ('Num PLP' nodes) and, per state, over its
+    'Data Min Max' ('Num DLP' points). 'Custom': coordinates given as arrays,
+        custom_spacing_physics = {dim: array}                       (time may be non-uniform; space must be uniform)
+        custom_spacing_data = {state: {dim: array}} or {dim: array} (the latter applies to every state with data)
+    Dimensions missing from the custom dicts fall back to 'Regular'.
 
-            def run_opt(init_params, fun, opt, max_iter, tol):
-                value_and_grad_fun = optax.value_and_grad_from_state(fun)
+    Interpolation from physics to data points is linear and separable over dimensions, stored as indices and weights
+    (``P`` also holds the equivalent dense matrices, physics x data, for inspection). Data outside the physics range
+    raise an error rather than being extrapolated.
+    """
 
-                def step(carry):
-                    params, state = carry
-                    value, grad = value_and_grad_fun(params, state=state)
-                    updates, state = opt.update(
-                        grad, state, params, value=value, grad=grad, value_fn=fun
-                    )
-                    params = optax.apply_updates(params, updates)
-                    return params, state
-
-                def continuing_criterion(carry):
-                    _, state = carry
-                    iter_num = optax.tree.get(state, 'count')
-                    grad = optax.tree.get(state, 'grad')
-                    err = optax.tree.norm(grad)
-                    return (iter_num == 0) | ((iter_num < max_iter) & (err >= tol))
-
-                init_carry = (init_params, opt.init(init_params))
-                final_params, final_state = jax.lax.while_loop(
-                    continuing_criterion, step, init_carry
-                )
-                return final_params, final_state
-
-            self.opt = optax.lbfgs()
-
-            self.run_opt = run_opt
-        self.obj_func = network.obj_func
-
+    def __init__(self, options_dict=None):
+        self._set_options(options_dict or {})
 
     def _set_options(self, options_dict):
-        default_options = {'atol':1e-6, 'maxiter':10000}
-        options_dict.update(default_options)
-        self.max_iter = options_dict['maxiter']
-        self.tol = options_dict['atol']
+        options = {"spacing": "Regular"}
+        options.update(options_dict)
+        self.options = options
+
+    def build_from_network(self, network, custom_spacing_physics=None, custom_spacing_data=None):
+        cp = custom_spacing_physics if custom_spacing_physics is not None else self.options.get("Physics Spacing")
+        cd = custom_spacing_data if custom_spacing_data is not None else self.options.get("Data Spacing")
+        self._create_spacing_dict(network, cp, cd)
+        self.set_grid(network)
+        self._create_interpolator(network)
+        network.mesh = self
+        network._check_dt()
+        return self
+
+    def _create_spacing_dict(self, network, custom_spacing_physics=None, custom_spacing_data=None):
+        if self.options["spacing"] not in ("Regular", "Custom"):
+            raise NotImplementedError("Spacing must be 'Regular' or 'Custom'")
+        custom = self.options["spacing"] == "Custom"
+        cp = (custom_spacing_physics or {}) if custom else {}
+        cd = (custom_spacing_data or {}) if custom else {}
+        physics, data = {}, {}
+        for sname, state in network.states.items():
+            data[sname] = {}
+            has_data = state.options.get("Num DLP", 0) > 0
+            for dname, dim in state.dimensions.items():
+                lo, hi = dim.domain["Physics Min Max"]
+                coords = np.asarray(cp[dname], float) if dname in cp else np.linspace(lo, hi, dim.options["Num PLP"])
+                if coords.size != dim.options["Num PLP"]:
+                    raise ValueError(f"'{dname}': {coords.size} physics coordinates for {dim.options['Num PLP']} nodes")
+                if dname in physics and not np.allclose(physics[dname], coords):
+                    raise ValueError(f"states disagree on the physics grid of dimension '{dname}'")
+                physics[dname] = coords
+                if not has_data:
+                    continue
+                if sname in cd and isinstance(cd[sname], dict) and dname in cd[sname]:
+                    data[sname][dname] = np.asarray(cd[sname][dname], float)
+                elif dname in cd and not isinstance(cd[dname], dict):
+                    data[sname][dname] = np.asarray(cd[dname], float)
+                elif dim.domain["Data Min Max"] is not None:
+                    dlo, dhi = dim.domain["Data Min Max"]
+                    data[sname][dname] = np.linspace(dlo, dhi, dim.options["Num DLP"])
+        self.spacing_physics = physics
+        self.spacing_data = {s: d for s, d in data.items() if d}
+        return self.spacing_physics, self.spacing_data
+
+    def set_grid(self, network):
+        grid = {}
+        for dname, coords in self.spacing_physics.items():
+            n = coords.size
+            steps = np.diff(coords)
+            if np.any(steps <= 0):
+                raise ValueError(f"physics coordinates of '{dname}' must be increasing")
+            uniform = bool(np.allclose(steps, steps[0], rtol=1e-9))
+            if dname != "t" and not uniform:
+                raise ValueError(f"spatial dimension '{dname}' must be uniformly spaced (central differences)")
+            grid[dname] = {"n": n, "min": float(coords[0]), "max": float(coords[-1]),
+                           "spacing": float(coords[-1] - coords[0]) / (n - 1), "coords": coords, "uniform": uniform}
+        if "t" not in grid:
+            raise ValueError("the network has no time dimension 't'")
+        self.grid = grid
+        self.data_grid = {s: {d: {"n": v.size, "vector": v} for d, v in dims.items()}
+                          for s, dims in self.spacing_data.items()}
+        self.t_nodes = jnp.asarray(grid["t"]["coords"])
+        self.dt_nodes = jnp.diff(self.t_nodes)
+
+    def _create_interpolator(self, network):
+        self.axes = {s: dict(st.axes_map) for s, st in network.states.items()}
+        self.interp, self.P = {}, {}
+        for sname, dims in self.spacing_data.items():
+            self.interp[sname], self.P[sname] = {}, {}
+            for dname, xd in dims.items():
+                xp = self.spacing_physics[dname]
+                tol = 1e-12 * max(1.0, abs(xp[-1] - xp[0]))
+                if xd.min() < xp[0] - tol or xd.max() > xp[-1] + tol:
+                    raise ValueError(f"state '{sname}', dimension '{dname}': data range [{xd.min():g}, {xd.max():g}] "
+                                     f"is outside the physics range [{xp[0]:g}, {xp[-1]:g}]")
+                idx = np.clip(np.searchsorted(xp, xd, side="right") - 1, 0, xp.size - 2)
+                w = np.clip((xd - xp[idx]) / (xp[idx + 1] - xp[idx]), 0.0, 1.0)
+                P = np.zeros((xp.size, xd.size))
+                P[idx, np.arange(xd.size)] += 1.0 - w
+                P[idx + 1, np.arange(xd.size)] += w
+                self.interp[sname][dname] = (jnp.asarray(idx), jnp.asarray(w))
+                self.P[sname][dname] = P
+        return self.P
+
+    def has_data_grid(self, state_name):
+        return state_name in self.interp and bool(self.interp[state_name])
+
+    def interpolate(self, state_name, U):
+        """A state on the physics grid -> its values on its data grid (linear in each dimension with data)."""
+        for dname, (idx, w) in self.interp[state_name].items():
+            axis = self.axes[state_name][dname]
+            a = jnp.moveaxis(U, axis, 0)
+            ww = w.reshape(w.shape + (1,) * (a.ndim - 1))
+            U = jnp.moveaxis((1.0 - ww) * a[idx] + ww * a[idx + 1], 0, axis)
+        return U
 
 
-    def fit(self, x0, data):
-        obj_func = lambda x: self.obj_func(x,data)
-        final_params, _ = self.run_opt(x0, obj_func, self.opt, max_iter=self.max_iter, tol=self.tol)
-        return final_params
+# ------------------------------------------------------------------------------------------------------- solver
+class Solver:
+    def __init__(self, network: Network, solver="l-bfgs", solver_options=None):
+        self._set_options(solver_options or {})
+        if solver != "l-bfgs":
+            raise NotImplementedError(f"solver '{solver}'")
+        import optax
+        import optax.tree
+
+        def run_opt(init_params, fun, opt, max_iter, tol):
+            value_and_grad_fun = optax.value_and_grad_from_state(fun)
+
+            def step(carry):
+                params, state = carry
+                value, grad = value_and_grad_fun(params, state=state)
+                updates, state = opt.update(grad, state, params, value=value, grad=grad, value_fn=fun)
+                return optax.apply_updates(params, updates), state
+
+            def continuing(carry):
+                _, state = carry
+                it = optax.tree.get(state, "count")
+                err = optax.tree.norm(optax.tree.get(state, "grad"))
+                return (it == 0) | ((it < max_iter) & (err >= tol))
+
+            return jax.lax.while_loop(continuing, step, (init_params, opt.init(init_params)))
+
+        self.opt = optax.lbfgs()
+        self.run_opt = run_opt
+        self.network = network
+        self.obj_func = network.obj_func
+
+    def _set_options(self, options_dict):
+        options = {"atol": 1e-6, "maxiter": 10000}
+        options.update(options_dict)  # the caller's settings win over the defaults
+        self.options = options
+        self.max_iter = options["maxiter"]
+        self.tol = options["atol"]
+
+    def fit(self, x0, data=None):
+        import optax.tree
+        fun = lambda x: self.obj_func(x, data)
+        final, state = self.run_opt(jnp.asarray(x0), fun, self.opt, max_iter=self.max_iter, tol=self.tol)
+        self.result = {"iterations": int(optax.tree.get(state, "count")),
+                       "grad_norm": float(optax.tree.norm(optax.tree.get(state, "grad"))),
+                       "loss": float(fun(final))}
+        return final

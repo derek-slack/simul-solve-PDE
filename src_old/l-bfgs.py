@@ -20,7 +20,7 @@ m = 1
 
 Osc = Underdamped_Oscillator(m,mu,k)
 # Create test train split, important that training points lie on physics loss points
-x_training, x_physics, y_training, v_training = Osc.generate_data(11,[0,1/3],31,1e-3)
+x_training, x_physics, y_training, v_training = Osc.generate_data(51,[0,1/2],101,1e-3)
 
 params_data = np.hstack([m, mu, k, y_training, v_training])
 
