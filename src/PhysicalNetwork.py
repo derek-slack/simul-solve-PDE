@@ -220,7 +220,9 @@ class Network:
     def set_physics_equation(self, state, equation_callable):
         """A no-argument callable returning a sympy expression, or a JAX callable ``f(t, X, theta, inputs, ops)``
         returning dX/dt for this state on the grid."""
-        n_args = len(inspect.signature(equation_callable).parameters)
+        n_args = sum(1 for p in inspect.signature(equation_callable).parameters.values()  # required ones only
+                     if p.default is inspect.Parameter.empty
+                     and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD))
         if n_args == 0:
             self.states[state].physics_equation = self._wrap_sympy(state, equation_callable())
         elif n_args == 5:

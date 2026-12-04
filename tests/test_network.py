@@ -279,3 +279,12 @@ def test_heat_inverse_from_sparse_sensors_in_space_and_time():
     p = Solver(net, "l-bfgs", {"maxiter": 5000, "atol": 1e-12}).fit(x0, {"U": heat_exact(D_true, t_s, z_s)})
     _, th = net._flat_to_vec(p)
     assert abs(float(th["D"]) / D_true - 1) < 0.01, float(th["D"])
+
+
+def test_equation_with_default_arguments_counts_as_sympy():
+    """lambda expr=expr: expr (the usual way to bind a loop variable) is a no-argument sympy equation."""
+    net = one_d_network(11)
+    expr = 2 * net.states["U"].sym
+    net.set_physics_equation("U", lambda expr=expr: expr)
+    out = net.states["U"].physics_equation(net.t_nodes, {"U": jnp.ones((3, 11))}, {}, {}, Ops(net, net.t_nodes, {}, {}))
+    assert np.allclose(np.asarray(out), 2.0)
