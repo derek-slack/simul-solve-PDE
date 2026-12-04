@@ -1,0 +1,1640 @@
+From 1c1d64bab05b431a9a4294cc222295b13f78a893 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 4 Dec 2026 10:38:04 -0500
+Subject: [PATCH] Generalize PhysicalNetwork into a PDE collocation solution
+ method
+
+Bug fixes
+- Network options were set to None (dict.update returns None)
+- Solver defaults overwrote the caller's maxiter and atol; mutable default argument
+- Spatial spacing used (max-min)/n for n nodes; now (max-min)/(n-1), matching linspace
+- `is not 't'` string identity comparison
+- Burgers example: periodic data vs zero-ghost operators, data times rounded off the physics nodes
+  (recovered nu 0.009705 before, 0.010000 after)
+- Oscillator example: state time range [0, 1/3] vs physics nodes spanning [0, 1]
+
+New
+- Boundary conditions supplying ghost values: Extrapolate, Dirichlet, Neumann, Periodic, with constant or
+  time/parameter/input-dependent values (src/boundary.py)
+- Equations as JAX callables f(t, X, theta, inputs, ops) alongside sympy; ops.d differentiates functions of the state
+- External inputs, constants, initial conditions
+- Observation functions of the states at arbitrary times (cubic Hermite interpolation between nodes)
+- Parameter transforms (log, logit, bounded, scaled) (src/transforms.py)
+- Non-uniform time grids; trapezoid discretization alongside Hermite-Simpson
+- Forward method-of-lines solver on the same equations with diffrax (src/forward.py)
+- Vectorized packing; Solver.result with iterations, gradient norm and loss
+- Tests (tests/), README
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01XhkU6RhFEn6LF65KAcEU7u
+---
+ .gitignore                                    |   3 +
+ README.md                                     | 119 ++-
+ .../burgers_data_generation.py                |  10 +-
+ examples_new_method/burgers_run_script.py     |   4 +
+ examples_new_method/harmonic_oscillator.py    |   3 +-
+ src/PhysicalNetwork.py                        | 735 +++++++++++-------
+ src/__init__.py                               |   5 +
+ src/boundary.py                               | 123 +++
+ src/forward.py                                |  99 +++
+ src/transforms.py                             |  83 ++
+ tests/__init__.py                             |   0
+ tests/src_old_oscillator.py                   |  28 +
+ tests/test_network.py                         | 190 +++++
+ 13 files changed, 1100 insertions(+), 302 deletions(-)
+ create mode 100644 .gitignore
+ create mode 100644 src/__init__.py
+ create mode 100644 src/boundary.py
+ create mode 100644 src/forward.py
+ create mode 100644 src/transforms.py
+ create mode 100644 tests/__init__.py
+ create mode 100644 tests/src_old_oscillator.py
+ create mode 100644 tests/test_network.py
+
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..75c6182
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,3 @@
++__pycache__/
++*.pyc
++.pytest_cache/
+diff --git a/README.md b/README.md
+index 1c0aef2..daac86c 100644
+--- a/README.md
++++ b/README.md
+@@ -1,2 +1,119 @@
+ # Physical-Network
+-A state and parameter estimation solving method
++
++A state and parameter estimation solving method for ODEs and PDEs by direct collocation.
++
++The states on a space–time grid and the unknown parameters are all decision variables of one optimization. The
++objective combines
++
++| term | what it measures |
++| --- | --- |
++| physics | collocation defects in time (Hermite–Simpson or trapezoid) of dX/dt = f(t, X, θ, inputs) |
++| data | measured states at the first `Num DLP` nodes, and/or observation functions of the states at any times |
++| boundary | the residual u − g at Dirichlet boundary nodes |
++| initial | the residual X(t₀) − X₀(θ), when an initial condition is set |
++
++weighted by `p_weight`, `d_weight`, `bc_weight` and `ic_weight` (all 1 by default). Spatial derivatives are
++second-order central differences; the boundary conditions supply the ghost values beyond each end of the grid.
++Everything is JAX, and the fit runs inside `jax.lax.while_loop` with optax L-BFGS.
++
++A forward solver (`src/forward.py`, diffrax) integrates the same equations by the method of lines. It gives initial
++guesses for the collocation and can be differentiated through for single-shooting fits.
++
++## Defining a problem
++
++```python
++from src.PhysicalNetwork import Network, Solver
++from src.boundary import Dirichlet, Neumann, Periodic
++from src import transforms as tr
++from src.forward import ForwardSolver
++
++net = Network()                                     # optional: {'dt': ...} or {'time grid': array}
++net.create_states(['U'], [['t', 'z']], [[[0, 0.5], [0, 1]]],
++                  [{'Num PLP': 41, 'Num DLP': 0}],  # per state
++                  [{'Num PLP': 41}, {'Num PLP': 21}])  # per dimension: time nodes, spatial nodes
++net.create_parameters(['D'], transforms={'D': 'log'})  # optimizer works on log D
++net.set_constants({'u_b': 0.5})                     # known, not estimated
++net.set_inputs({'q': (t_samples, q_samples)})       # forcing: callable of t, or samples interpolated linearly
++net.set_grid()
++```
++
++### Equations
++
++Either a sympy expression (no arguments), as in the examples:
++
++```python
++net.set_physics_equation('U', lambda: net.parameters['D'] * net.states['U'].derivative['zz'])
++```
++
++or a JAX callable `f(t, X, theta, inputs, ops)` returning dX/dt on the grid. `X`, `theta` and `inputs` are dicts;
++`theta` holds parameters and constants in physical units. `ops.d` differentiates any array laid out like a state,
++which is what sympy cannot do, e.g. a derivative of a function of the state:
++
++```python
++phi = lambda u: u + u**3
++flux = (Dirichlet(lambda t, th, u: phi(th['u_b'])), Neumann(lambda t, th, u: -u['q'] / th['D']))
++net.set_physics_equation('U', lambda t, X, th, u, ops:
++                         th['D'] * ops.d(phi(X['U']), 'zz', like='U', bc={'z': flux}))
++```
++
++A condition on U is not a condition on φ(U), so derivatives of derived fields take their own `bc`.
++
++### Boundary conditions
++
++`net.set_boundary_condition('U', 'z', (left, right))`, or one condition for both ends. Values are constants or
++callables `g(t, theta, inputs)`.
++
++| condition | meaning |
++| --- | --- |
++| `Extrapolate()` | none (default); first derivative one-sided second order at the ends |
++| `Dirichlet(g)` | u = g; the node's defect is replaced by the residual u − g |
++| `Neumann(g)` | du/dz = g (coordinate direction, not outward normal) |
++| `Periodic()` | the end nodes are the same point |
++
++The grid includes both ends: `linspace(min, max, n)`, spacing `(max − min)/(n − 1)`.
++
++### Initial conditions, data, observations
++
++```python
++net.set_initial_condition('U', lambda th, u: jnp.full(21, th['u_b']))   # or an array
++net.add_observation('surface', lambda t, X, th, u, ops: jnp.log(X['U'][:, -1]), t_obs, y_obs, sigma=1e-3)
++```
++
++Observation times need not be time nodes: states between nodes come from the cubic Hermite polynomial through the
++node values and their time derivatives, the same polynomial Hermite–Simpson collocates. The original interface
++(`Solver.fit(x0, {'U': data})` with data at the first `Num DLP` nodes) still works.
++
++### Solving
++
++```python
++net.discretize()                                    # 'Hermite-Simpson' (default) or 'trapezoid'
++x0 = ForwardSolver(net).initial_guess({'D': 0.3})   # forward-solved states as the starting point
++p = Solver(net, 'l-bfgs', {'maxiter': 5000, 'atol': 1e-12}).fit(x0)
++X, theta = net._flat_to_vec(p)                      # theta in physical units
++net.loss_terms(p)                                   # each term at the solution
++```
++
++`Solver.result` records iterations, final gradient norm and loss. If `iterations` equals `maxiter`, the fit did not
++converge: compare the loss with the loss at a known-good point before trusting the parameters.
++
++## Notes
++
++- Time is the first axis of every state. Non-uniform time grids are supported (`{'time grid': t}`); if both `dt` and
++  a state time range are given and disagree, `dt` wins and a warning says so.
++- Dirichlet and initial conditions are penalties, so they hold to the level of the rest of the loss. Raise
++  `bc_weight` or `ic_weight` to tighten them.
++- At a Neumann boundary node the ghost-node second derivative is first order pointwise; the solution is still second
++  order (see `tests/`).
++- Coarse, strongly non-uniform time grids can make L-BFGS slow to converge; check `Solver.result`.
++
++## Tests
++
++```
++python -m pytest tests -q
++```
++
++Derivative convergence for every boundary condition, transforms, the oscillator example, the forward solver against
++the exact heat-equation solution, recovery of a diffusivity from a surface observation, and a nonlinear diffusion
++problem with a time-dependent flux input on a non-uniform grid.
++
++Requires jax, optax, sympy; the forward solver also needs diffrax.
+diff --git a/examples_new_method/burgers_data_generation.py b/examples_new_method/burgers_data_generation.py
+index ca3408d..07a12ef 100644
+--- a/examples_new_method/burgers_data_generation.py
++++ b/examples_new_method/burgers_data_generation.py
+@@ -101,13 +101,9 @@ class BurgersEquation:
+         t_physics : array, shape (n_physics_points,)
+             Time collocation points
+         """
+-        # Generate fine-grained solution
+-        t_fine, u_fine = self.solve(t_span, 500)
+-
+-        # Sample sparse data points
+-        data_indices = np.linspace(0, len(t_fine) - 1, n_data_points, dtype=int)
+-        t_data = t_fine[data_indices]
+-        u_data = u_fine[data_indices, :]
++        # Solve directly at the data times, so they coincide with the physics nodes when the spacings agree
++        # (indexing a 500-point solution rounds the times off the nodes)
++        t_data, u_data = self.solve(t_span, n_data_points)
+ 
+         # Physics collocation points (uniformly spaced)
+         t_physics = np.linspace(t_span[0], t_span[1], n_physics_points)
+diff --git a/examples_new_method/burgers_run_script.py b/examples_new_method/burgers_run_script.py
+index b195577..28da7cf 100644
+--- a/examples_new_method/burgers_run_script.py
++++ b/examples_new_method/burgers_run_script.py
+@@ -12,6 +12,7 @@ jax.config.update("jax_enable_x64", True)
+ import jax.numpy as jnp
+ from burgers_data_generation import BurgersEquation
+ from src.PhysicalNetwork import Network, Solver
++from src.boundary import Periodic
+ import numpy as np
+ 
+ nu_true = 0.01
+@@ -56,6 +57,9 @@ model.create_parameters(['nu'])
+ # Set up spatial grid
+ model.set_grid()
+ 
++# The data generator uses periodic boundaries; the physics must use the same ones
++model.set_boundary_condition('U', 'x', Periodic())
++
+ 
+ def burgers_equation():
+     U = model.states['U']
+diff --git a/examples_new_method/harmonic_oscillator.py b/examples_new_method/harmonic_oscillator.py
+index 1bc1009..62497cc 100644
+--- a/examples_new_method/harmonic_oscillator.py
++++ b/examples_new_method/harmonic_oscillator.py
+@@ -25,7 +25,8 @@ model = Network({'dt': 1/30})
+ model.p_weight = 1
+ model.d_weight = 1
+ 
+-model.create_states(['X','V'], [['t'],['t']],[[[0,1/3]],[[0,1/3]]],[{'Num PLP':31,'Num DLP':11},{'Num PLP':31,'Num DLP':0}],[{'Num PLP':31}])
++# Time range of the physics grid: 31 nodes at dt = 1/30 span [0, 1] (the data cover the first 11 nodes)
++model.create_states(['X','V'], [['t'],['t']],[[[0,1]],[[0,1]]],[{'Num PLP':31,'Num DLP':11},{'Num PLP':31,'Num DLP':0}],[{'Num PLP':31}])
+ model.create_parameters(['mu','k'])
+ 
+ model.set_grid()
+diff --git a/src/PhysicalNetwork.py b/src/PhysicalNetwork.py
+index 3b15922..58cabe7 100644
+--- a/src/PhysicalNetwork.py
++++ b/src/PhysicalNetwork.py
+@@ -1,308 +1,463 @@
+-import jax
+-import jax.numpy as jnp
++"""Simultaneous state and parameter estimation for PDEs by direct collocation.
++
++The states on a space-time grid and the parameters are all decision variables. The objective is
++
++    p_weight * physics loss  +  d_weight * data loss  +  bc_weight * boundary loss  +  ic_weight * initial loss
++
++* physics loss: collocation defects in time (Hermite-Simpson or trapezoid) of dX/dt = f(t, X, theta, inputs), with the
++  spatial derivatives in f taken by central differences whose boundary values come from boundary conditions
++  (see boundary.py)
++* data loss: either measured states at the first 'Num DLP' time nodes (the original interface), or observation
++  functions of the states compared with measurements at any times (states between nodes are interpolated with the
++  same cubic Hermite polynomial the collocation uses)
++* boundary loss: the residual u - g at Dirichlet boundary nodes, which replace those nodes' defects
++* initial loss: the residual X(t0) - X0(theta, inputs), if an initial condition is set
++
++Equations are given either as sympy expressions of states, derivatives, parameters, constants and inputs (the
++original interface), or as plain JAX callables ``f(t, X, theta, inputs, ops)`` for anything sympy cannot express (for
++example tabulated functions, or derivatives of functions of the state through ``ops.d``).
++
++Parameters can carry transforms (transforms.py), so the optimizer works on unconstrained variables.
++
++Everything inside the objective is JAX, so the whole fit is differentiable and runs inside jax.lax.while_loop.
++"""
++
+ import warnings
+-from sympy.utilities.lambdify import lambdify
+ from collections import Counter
+ 
++import jax
++import jax.numpy as jnp
++import numpy as np
+ import sympy as sp
++from sympy.utilities.lambdify import lambdify
+ 
++from . import transforms as _tr
++from .boundary import BoundaryCondition, Extrapolate, as_pair, central_difference
+ 
++
++# --------------------------------------------------------------------------------------------------------- inputs
++class Inputs:
++    """External inputs (forcing) as functions of time.
++
++    Each input is a JAX-traceable callable ``u(t)`` or a pair ``(t_samples, values)`` that is interpolated linearly.
++    """
++
++    def __init__(self, spec=None):
++        self._spec = {}
++        for name, value in (spec or {}).items():
++            self.add(name, value)
++
++    def add(self, name, value):
++        if callable(value):
++            self._spec[name] = value
++        else:
++            ts, vs = value
++            ts, vs = jnp.asarray(ts, dtype=float), jnp.asarray(vs, dtype=float)
++            if ts.ndim != 1 or ts.shape != vs.shape:
++                raise ValueError(f"input '{name}': samples must be 1-D arrays of equal length")
++            self._spec[name] = (lambda t, ts=ts, vs=vs: jnp.interp(t, ts, vs))
++
++    def names(self):
++        return list(self._spec)
++
++    def at(self, t):
++        return {name: fn(t) for name, fn in self._spec.items()}
++
++
++# ------------------------------------------------------------------------------------------------------ operators
++class Ops:
++    """Spatial derivatives at a set of times, handed to callable equations and observations.
++
++    ``ops.d(array, 'zz', like='U')`` differentiates any array laid out like state 'U' (same axes), using U's boundary
++    conditions unless ``bc`` overrides them: ``bc={'z': (left, right)}`` or ``bc={'z': condition}``.
++    Derivatives of functions of the state (e.g. d^2 phi(U)/dz^2) need their own conditions, since a condition on U
++    is not a condition on phi(U).
++    """
++
++    def __init__(self, network, t, theta, inputs):
++        self.net, self.t, self.theta, self.inputs = network, t, theta, inputs
++
++    def d(self, array, dims, like=None, bc=None):
++        state = self.net._state_for(dims, like)
++        bc = bc or {}
++        out = array
++        for dim, order in Counter(dims).items():
++            axis = state.axes_map[dim]
++            left, right = as_pair(bc[dim]) if dim in bc else state.bc[dim]
++            h = self.net.grid[dim]["spacing"]
++            a = jnp.moveaxis(out, axis, -1)
++            lg = left.ghost(a, "left", h, self.t, self.theta, self.inputs)
++            rg = right.ghost(a, "right", h, self.t, self.theta, self.inputs)
++            out = jnp.moveaxis(central_difference(a, order, h, lg, rg), -1, axis)
++        return out
++
++
++# -------------------------------------------------------------------------------------------------------- network
+ class Network:
+-    def __init__(self, options_dict):
++    def __init__(self, options_dict=None):
+         self.parameters = {}
+-        self.operators = {}
++        self.transforms = {}
++        self.constants = {}
++        self.constant_symbols = {}
++        self.input_symbols = {}
++        self.inputs = Inputs()
++        self.observations = []
++        self.initial_conditions = {}
+         self.states_map = None
+-        self._set_options(options_dict)
++        self.p_weight, self.d_weight, self.bc_weight, self.ic_weight = 1.0, 1.0, 1.0, 1.0
++        self._set_options(options_dict or {})
+ 
+     def _set_options(self, options_dict):
+-        default = {'atol':1e-6, 'Num PLP':100, 'Num DLP':10, 'Solver':'l-bfgs'}
+-        self.options = default.update(options_dict)
+-        self.dt_physics = options_dict['dt']
+-
++        options = {"atol": 1e-6, "Num PLP": 100, "Num DLP": 10, "Solver": "l-bfgs"}
++        options.update(options_dict)
++        self.options = options
++        self.dt_physics = options.get("dt")
+ 
++    # ---------------------------------------------------------------- states, parameters, constants, inputs
+     def create_states(self, name, dimensions_list, min_max, state_options=None, dim_options=None):
+-
+-        if hasattr(self, 'states'):
++        if hasattr(self, "states"):
+             warnings.warn("State vectors already created, new states will be appended to the existing vector")
+-            print(f'State vector: {self.states}')
+-            states = self.states
+-            states_map = self.states_map
+-            states_ind = len(states_map)
++            states, states_map = self.states, self.states_map
+         else:
+-            states = {}
+-            states_map = {}
+-            states_ind = 0
++            states, states_map = {}, {}
++        start = len(states_map)
++        state_options = state_options or [{} for _ in name]
+         for i, st in enumerate(name):
++            if dimensions_list[i][0] != "t":
++                raise ValueError(f"state '{st}': the first dimension must be time 't'")
+             states[st] = StateVariable(st, dimensions_list[i], min_max[i], state_options[i], dim_options)
+-            states_map.update({st: states_ind+i})
+-
+-        self.states = states
+-        self.states_map = states_map
++            states_map[st] = start + i
++        self.states, self.states_map = states, states_map
+ 
+-    def create_parameters(self, names):
++    def create_parameters(self, names, transforms=None):
++        """Parameters to estimate. ``transforms`` maps a name to a Transform, 'log', 'logit' or ('bounded', lo, hi)."""
++        transforms = transforms or {}
+         for name in names:
+             self.parameters[name] = sp.Symbol(name)
+-
++            self.transforms[name] = _tr.make(transforms.get(name))
++
++    def set_constants(self, values):
++        """Known quantities: available to equations by name (as sympy symbols too) but not optimized."""
++        for name, value in values.items():
++            if name in self.parameters:
++                raise ValueError(f"'{name}' is already a parameter to estimate")
++            self.constants[name] = value
++            self.constant_symbols[name] = sp.Symbol(name)
++
++    def set_inputs(self, spec):
++        """External inputs, by name: callables of t or (t_samples, values). Usable in equations, conditions,
++        observations; in sympy equations through ``model.input_symbols[name]``."""
++        for name, value in spec.items():
++            self.inputs.add(name, value)
++            self.input_symbols[name] = sp.Symbol(name)
++
++    def set_boundary_condition(self, state, dim, bc):
++        """bc: one BoundaryCondition for both ends, or a (left, right) pair."""
++        st = self.states[state]
++        if dim not in st.axes_map or dim == "t":
++            raise ValueError(f"state '{state}' has no spatial dimension '{dim}'")
++        st.bc[dim] = as_pair(bc)
++
++    def set_initial_condition(self, state, value):
++        """X(t0) for a state: an array of the spatial shape, or a callable ``X0(theta, inputs)``."""
++        self.initial_conditions[state] = value
++
++    def add_observation(self, name, fn, t_data, data, weight=1.0, sigma=1.0):
++        """Data that are a function of the states: ``fn(t, X, theta, inputs, ops) -> array`` shaped like ``data``.
++
++        ``X`` holds each state at the times ``t_data`` (time axis first), interpolated between collocation nodes.
++        """
++        self.observations.append({
++            "name": name, "fn": fn, "t": jnp.asarray(t_data, dtype=float), "data": jnp.asarray(data, dtype=float),
++            "weight": float(weight), "sigma": sigma,
++        })
++
++    # --------------------------------------------------------------------------------------------- grid
+     def set_grid(self):
+-        grid_dict = {}
+-        for key, state in self.states.items():
+-            for name, dim in state.dimensions.items():
+-                grid_dict.update({dim:{'n':dim.options['Num PLP'],'spacing':(dim.options['Min Max'][1]-dim.options['Min Max'][0])/dim.options['Num PLP']}})
+-        self.grid = grid_dict
+-        self._create_derivative_operators()
+-
+-    def _create_derivative_operators(self):
+-        for dim, props in self.grid.items():
+-            n = props['n']
+-            dx = props['spacing']
+-            if dim.name is not 't':
+-
+-                # 1st Order (Central Difference)
+-                D1 = jnp.zeros((n, n))
+-                for i in range(1, n - 1):
+-                    D1 = D1.at[i, i - 1].set(-1 / (2 * dx))
+-                    D1 = D1.at[i, i + 1].set(1 / (2 * dx))
+-
+-                # Boundaries (one-sided differences)
+-                D1 = D1.at[0, 0].set(-3 / (2 * dx))
+-                D1 = D1.at[0, 1].set(4 / (2 * dx))
+-                D1 = D1.at[0, 2].set(-1 / (2 * dx))
+-
+-                D1 = D1.at[-1, -3].set(1 / (2 * dx))
+-                D1 = D1.at[-1, -2].set(-4 / (2 * dx))
+-                D1 = D1.at[-1, -1].set(3 / (2 * dx))
+-
+-                # 2nd Order (Central Difference)
+-                D2 = jnp.zeros((n, n))
+-                for i in range(1, n - 1):
+-                    D2 = D2.at[i, i - 1].set(1 / (dx ** 2))
+-                    D2 = D2.at[i, i].set(-2 / (dx ** 2))
+-                    D2 = D2.at[i, i + 1].set(1 / (dx ** 2))
+-
+-                # 2nd Order Boundary conditions,
+-                D2 = D2.at[0, 0].set(-2 / (dx ** 2))
+-                D2 = D2.at[0, 1].set(1 / (dx ** 2))
+-
+-                D2 = D2.at[-1, -2].set(1 / (dx ** 2))
+-                D2 = D2.at[-1, -1].set(-2 / (dx ** 2))
+-
+-                self.operators[dim.name] = {1: D1, 2: D2}
+-
+-                print(f"Created derivative operators for '{dim}': {n}x{n} matrices")
+-
+-    def _apply_finite_difference(self, state_array, deriv_key, axes_map):
+-        deriv_counts = Counter(deriv_key)
+-        out_array = state_array
+-
+-        for dim_name, order in deriv_counts.items():
+-            target_axis = axes_map[dim_name]
+-            D_matrix = self.operators[dim_name][order]
+-
+-            out_array = jnp.moveaxis(out_array, target_axis, -1)
+-
+-            out_array = out_array @ D_matrix.T
+-            out_array = jnp.moveaxis(out_array, -1, target_axis)
+-
+-        return out_array
+-
++        grid = {}
++        for st in self.states.values():
++            for dname, dim in st.dimensions.items():
++                lo, hi = dim.options["Min Max"]
++                n = dim.options["Num PLP"]
++                entry = {"n": n, "min": lo, "max": hi, "spacing": (hi - lo) / (n - 1)}
++                if dname in grid and dname != "t" and (grid[dname]["n"], grid[dname]["min"], grid[dname]["max"]) != (
++                        n, lo, hi):
++                    raise ValueError(f"states disagree on the grid of dimension '{dname}'")
++                grid.setdefault(dname, entry)
++        self.grid = grid
++        self.coords = {d: np.linspace(g["min"], g["max"], g["n"]) for d, g in grid.items() if d != "t"}
++        self._set_time_grid()
++
++    def _set_time_grid(self):
++        n_t = self.grid["t"]["n"]
++        if "time grid" in self.options:
++            t = np.asarray(self.options["time grid"], dtype=float)
++            if t.shape != (n_t,) or np.any(np.diff(t) <= 0):
++                raise ValueError("'time grid' must be increasing with one entry per time node")
++        elif self.dt_physics is not None:
++            t = self.grid["t"]["min"] + self.dt_physics * np.arange(n_t)
++            grid_dt = (self.grid["t"]["max"] - self.grid["t"]["min"]) / (n_t - 1)
++            if not np.isclose(grid_dt, self.dt_physics, rtol=1e-9):
++                warnings.warn(f"option 'dt' = {self.dt_physics:g} disagrees with the time range of the states "
++                              f"(spacing {grid_dt:g}); using 'dt', so the time nodes span "
++                              f"[{t[0]:g}, {t[-1]:g}]")
++        else:
++            t = np.linspace(self.grid["t"]["min"], self.grid["t"]["max"], n_t)
++        self.t_nodes = jnp.asarray(t)
++        self.dt_nodes = jnp.diff(self.t_nodes)
++
++    def _state_for(self, dims, like):
++        if like is not None:
++            return self.states[like]
++        cands = [s for s in self.states.values() if all(d in s.axes_map for d in dims)]
++        if len(cands) != 1:
++            raise ValueError(f"ops.d: say which state the array is laid out like (like=...); candidates "
++                             f"{[s.name for s in cands]}")
++        return cands[0]
++
++    # ----------------------------------------------------------------------------------------- equations
+     def set_physics_equation(self, state, equation_callable):
+-        sym_expr = equation_callable()
+-
+-        ordered_syms = sorted(list(sym_expr.free_symbols), key=lambda s: s.name)
+-        raw_jax_func = lambdify(ordered_syms, sym_expr, modules="jax")
+-
+-        def physics_loss_wrapper(X_dict, theta):
+-            args_dict = {}
+-
+-            for state_name, state_array in X_dict.items():
+-                args_dict[state_name] = state_array
+-            for param_name in self.parameters.keys():
+-                args_dict[param_name] = theta[param_name]
+-
+-            for sym in ordered_syms:
++        """Either a no-argument callable returning a sympy expression (original interface), or a JAX callable
++        ``f(t, X, theta, inputs, ops)`` returning dX/dt for this state on the grid."""
++        import inspect
++        n_args = len(inspect.signature(equation_callable).parameters)
++        if n_args == 0:
++            self.states[state].physics_equation = self._wrap_sympy(state, equation_callable())
++        elif n_args == 5:
++            self.states[state].physics_equation = equation_callable
++        else:
++            raise ValueError("an equation takes no arguments (sympy) or (t, X, theta, inputs, ops)")
++
++    def _wrap_sympy(self, state, sym_expr):
++        sym_expr = sp.sympify(sym_expr)
++        ordered = sorted(sym_expr.free_symbols, key=lambda s: s.name)
++        raw = lambdify(ordered, sym_expr, modules="jax")
++        target = self.states[state]
++
++        def wrapper(t, X, theta, inputs, ops):
++            args = dict(X)
++            args.update(theta)
++            nd = X[state].ndim
++            for name, value in inputs.items():  # one value per time, broadcast over space
++                v = jnp.asarray(value)
++                args[name] = v.reshape(v.shape + (1,) * (nd - v.ndim)) if v.ndim >= 1 else v
++            for sym in ordered:
+                 if "_d_" in sym.name:
+-                    base_state, deriv_key = sym.name.split("_d_")
+-                    state_array = args_dict[base_state]
+-                    axes_map = self.states[base_state].axes_map
+-
+-                    args_dict[sym.name] = self._apply_finite_difference(
+-                        state_array, deriv_key, axes_map
+-                    )
+-
+-            ordered_args = [args_dict[sym.name] for sym in ordered_syms]
+-            return raw_jax_func(*ordered_args)
+-
+-        self.states[state].physics_equation = physics_loss_wrapper
+-
+-    def solve_physics_all(self, X, theta):
+-        state_sol = {}
+-        for name, state in self.states.items():
+-            state_sol.update({name:state.physics_equation(X, theta)})
+-        return state_sol
+-
+-    def discretize(self,method='Hermite-Simpson'):
+-        if method == 'Hermite-Simpson':
+-            def physics_loss(X, theta):
+-
+-                X_mid_dict = {}
+-                X_k_dict = {}
+-                X_k_1_dict = {}
+-                X_dot_k_dict = {}
+-                X_dot_k_1_dict = {}
++                    base, key = sym.name.split("_d_")
++                    args[sym.name] = ops.d(X[base], key, like=base)
++            out = raw(*[args[s.name] for s in ordered])
++            return jnp.broadcast_to(out, X[state].shape)
++
++        return wrapper
++
++    def _theta_full(self, theta):
++        full = dict(self.constants)
++        full.update(theta)
++        return full
++
++    def node_rhs(self, t, X, theta):
++        """dX/dt for every state at times t (each X array has len(t) on its time axis)."""
++        inputs = self.inputs.at(t)
++        ops = Ops(self, t, theta, inputs)
++        return {name: st.physics_equation(t, X, theta, inputs, ops) for name, st in self.states.items()}
++
++    def solve_physics_all(self, X, theta, t=None):
++        t = self.t_nodes if t is None else t
++        return self.node_rhs(t, X, self._theta_full(theta))
++
++    # ------------------------------------------------------------------------------------ discretisation
++    def discretize(self, method="Hermite-Simpson"):
++        if method not in ("Hermite-Simpson", "trapezoid"):
++            raise NotImplementedError(f"unknown method '{method}'")
++        self.method = method
++
++        def physics_loss(X, theta, Xdot=None):
++            t = self.t_nodes
++            Xdot = self.node_rhs(t, X, theta) if Xdot is None else Xdot
++            total = 0.0
++            if method == "Hermite-Simpson":
++                tm = 0.5 * (t[1:] + t[:-1])
++                Xm = {}
++                for s, x in X.items():
++                    dt = _bcast(self.dt_nodes, x[1:])
++                    Xm[s] = 0.5 * (x[1:] + x[:-1]) + dt / 8.0 * (Xdot[s][:-1] - Xdot[s][1:])
++                Xdot_m = self.node_rhs(tm, Xm, theta)
++            for s, x in X.items():
++                dt = _bcast(self.dt_nodes, x[1:])
++                if method == "Hermite-Simpson":
++                    defect = (x[1:] - x[:-1]) - dt / 6.0 * (Xdot[s][:-1] + 4.0 * Xdot_m[s] + Xdot[s][1:])
++                else:
++                    defect = (x[1:] - x[:-1]) - dt / 2.0 * (Xdot[s][:-1] + Xdot[s][1:])
++                mask = self.states[s].dirichlet_mask()
++                if mask is not None:
++                    defect = defect * (1.0 - mask)
++                total = total + jnp.sum(jnp.square(defect))
++            return total
+ 
+-                X_dot = self.solve_physics_all(X, theta)
+-
+-                for state in X.keys():
+-                    X_k = X[state][1:, ...]
+-                    X_k_1 = X[state][0:-1,...]
+-
+-                    X_dot_k = X_dot[state][1:,...]
+-                    X_dot_k_1 = X_dot[state][0:-1,...]
+-
+-                    X_k_dict.update({state: X_k})
+-                    X_k_1_dict.update({state: X_k_1})
+-
+-                    X_dot_k_dict.update({state: X_dot_k})
+-                    X_dot_k_1_dict.update({state: X_dot_k_1})
+-
+-                    X_mid = 0.5 * (X_k + X_k_1) + (self.dt_physics / 8.0) * (X_dot_k_1 - X_dot_k)
+-
+-                    X_mid_dict.update({state: X_mid})
+-                X_dot_mid = self.solve_physics_all(X_mid_dict, theta)
+-
+-                total_physics_loss = 0.0
+-
+-                for state_name in X.keys():
+-                    # Retrieve the pieces
+-                    X_k = X_k_dict[state_name]
+-                    X_k_1 = X_k_1_dict[state_name]
+-                    X_dot_k = X_dot_k_dict[state_name]
+-                    X_dot_k_1 = X_dot_k_1_dict[state_name]
+-
+-                    defect = (X_k - X_k_1) - (self.dt_physics / 6.0) * (X_dot_k + 4.0 * X_dot_mid[state_name] + X_dot_k_1)
+-
+-                    total_physics_loss += jnp.sum(jnp.square(defect))
+-
+-                return total_physics_loss
+-
+-        else:
+-            raise NotImplementedError
+         self.physics_error = physics_loss
+ 
+-    def _flat_to_vec(self, x):
+-        X = {}
+-        ind = 0
+-        theta = {}
+-        for sym in self.parameters.keys():
+-            theta.update({sym: x[ind]})
+-            ind = ind + 1
+-
+-        for sym, state in self.states.items():
+-            n_points = state.n_points
+-            x_state = x[ind:ind+n_points]
+-            X_state = jnp.reshape(x_state, state.grid_shape)
+-            X.update({sym: X_state})
+-
+-            ind += n_points
+-        return X, theta
++    # ------------------------------------------------------------------------------- other loss terms
++    def boundary_error(self, X, theta):
++        t = self.t_nodes
++        inputs = self.inputs.at(t)
++        total = 0.0
++        for s, st in self.states.items():
++            for dim, (left, right) in st.bc.items():
++                a = jnp.moveaxis(X[s], st.axes_map[dim], -1)
++                for side, cond in (("left", left), ("right", right)):
++                    if cond.is_dirichlet:
++                        node = a[..., 0:1] if side == "left" else a[..., -1:]
++                        total = total + jnp.sum(jnp.square(node - cond.boundary_value(a, t, theta, inputs)))
++        return total
++
++    def initial_error(self, X, theta):
++        total = 0.0
++        if not self.initial_conditions:
++            return total
++        inputs0 = self.inputs.at(self.t_nodes[:1])
++        for s, value in self.initial_conditions.items():
++            x0 = value(theta, inputs0) if callable(value) else jnp.asarray(value)
++            total = total + jnp.sum(jnp.square(X[s][0] - x0))
++        return total
+ 
+     def data_error(self, X_dict, data_dict):
+-
++        """Original interface: measured states at the first 'Num DLP' time nodes."""
+         data_loss = 0.0
+-
+-        for state_name, true_data in data_dict.items():
+-
+-            n_dlp = self.states[state_name].options['Num DLP']
+-
++        for state_name, true_data in (data_dict or {}).items():
++            n_dlp = self.states[state_name].options.get("Num DLP", 0)
+             if n_dlp == 0:
+                 continue
+-
+-            predicted_slice = X_dict[state_name][:n_dlp, ...]
+-
+-
+-            if predicted_slice.shape != true_data.shape:
+-                raise ValueError(
+-                    f"Shape mismatch in data_error for state '{state_name}'. "
+-                    f"Predicted slice has shape {predicted_slice.shape}, "
+-                    f"but training data has shape {true_data.shape}."
+-                )
+-
+-
+-            data_loss += jnp.sum(jnp.square(predicted_slice - true_data))
+-
++            predicted = X_dict[state_name][:n_dlp, ...]
++            true_data = jnp.asarray(true_data)
++            if predicted.shape != true_data.shape:
++                raise ValueError(f"Shape mismatch in data_error for state '{state_name}': predicted "
++                                 f"{predicted.shape}, data {true_data.shape}")
++            data_loss += jnp.sum(jnp.square(predicted - true_data))
+         return data_loss
+ 
+-
+-    def obj_func(self, x, data):
+-
+-        state_vecs, theta = self._flat_to_vec(x)
+-        physics_loss = self.physics_error(state_vecs,theta)
+-        data_loss = self.data_error(state_vecs,data)
+-
+-        return self.p_weight*physics_loss + self.d_weight*data_loss
++    def states_at(self, t_query, X, Xdot):
++        """States at arbitrary times inside the grid, by the cubic Hermite polynomial through the nodes."""
++        t = self.t_nodes
++        k = jnp.clip(jnp.searchsorted(t, t_query, side="right") - 1, 0, t.shape[0] - 2)
++        h = t[k + 1] - t[k]
++        s = (t_query - t[k]) / h
++        h00, h10 = 2 * s ** 3 - 3 * s ** 2 + 1, s ** 3 - 2 * s ** 2 + s
++        h01, h11 = -2 * s ** 3 + 3 * s ** 2, s ** 3 - s ** 2
++        out = {}
++        for name, x in X.items():
++            b = lambda v: _bcast(v, x[k])
++            out[name] = (b(h00) * x[k] + b(h10 * h) * Xdot[name][k] + b(h01) * x[k + 1]
++                         + b(h11 * h) * Xdot[name][k + 1])
++        return out
++
++    def observation_error(self, X, theta, Xdot):
++        total = 0.0
++        for ob in self.observations:
++            t = ob["t"]
++            Xq = self.states_at(t, X, Xdot)
++            inputs = self.inputs.at(t)
++            pred = ob["fn"](t, Xq, theta, inputs, Ops(self, t, theta, inputs))
++            total = total + ob["weight"] * jnp.sum(jnp.square((pred - ob["data"]) / ob["sigma"]))
++        return total
++
++    def loss_terms(self, x, data=None):
++        X, theta = self._flat_to_vec(x)
++        theta = self._theta_full(theta)
++        Xdot = self.node_rhs(self.t_nodes, X, theta)
++        return {
++            "physics": self.physics_error(X, theta, Xdot),
++            "data": self.data_error(X, data) + self.observation_error(X, theta, Xdot),
++            "boundary": self.boundary_error(X, theta),
++            "initial": self.initial_error(X, theta),
++        }
++
++    def obj_func(self, x, data=None):
++        L = self.loss_terms(x, data)
++        return (self.p_weight * L["physics"] + self.d_weight * L["data"] + self.bc_weight * L["boundary"]
++                + self.ic_weight * L["initial"])
++
++    # --------------------------------------------------------------------------------- packing
++    def _flat_to_vec(self, x):
++        """Decision vector -> (states, parameters in physical units). Parameters come first, then the states."""
++        theta, ind = {}, 0
++        for name in self._estimated():
++            theta[name] = self.transforms[name].forward(x[ind])
++            ind += 1
++        X = {}
++        for name, state in self.states.items():
++            X[name] = jnp.reshape(x[ind:ind + state.n_points], state.grid_shape)
++            ind += state.n_points
++        return X, theta
+ 
+     def _vec_to_flat(self, X, theta):
+-        x_parts = []
+-
+-        for param_name in self.parameters.keys():
+-            x_parts.append(theta[param_name])
++        parts = [jnp.reshape(self.transforms[n].inverse(jnp.asarray(theta[n], dtype=float)), (1,))
++                 for n in self._estimated()]
++        parts += [jnp.ravel(jnp.asarray(X[name], dtype=float)) for name in self.states]
++        return jnp.concatenate(parts)
+ 
+-        for state_name, state in self.states.items():
+-            state_array = X[state_name]
+-            x_parts.extend(state_array.flatten())
++    def _estimated(self):
++        return list(self.parameters)
+ 
+-        return jnp.array(x_parts)
+ 
++def _bcast(v, like):
++    """Reshape a per-time vector to broadcast against an array whose first axis is time."""
++    v = jnp.asarray(v)
++    return v.reshape(v.shape + (1,) * (like.ndim - v.ndim))
+ 
+ 
+ class StateVariable:
+     def __init__(self, name, dimensions, min_max, state_options, dim_options):
+         self.name = name
+-
+-        self.axes_map = {dim:i for i, dim in enumerate(dimensions)}
++        self.axes_map = {dim: i for i, dim in enumerate(dimensions)}
+         self.dimensions = self._set_dimensions(dimensions, dim_options, min_max)
+         self._process_dimensions()
+-
+         self.sym = sp.Symbol(name)
+         self.derivative = DerivativeAccessor(name, self.dimensions)
+         self.min_max = min_max
+-
++        self.bc = {d: (Extrapolate(), Extrapolate()) for d in dimensions if d != "t"}
+         self._set_options(state_options)
+ 
+     def _set_options(self, options_dict):
+         self.options = {}
+-        self.options.update(options_dict)
++        self.options.update(options_dict or {})
+ 
+     def _set_dimensions(self, dimensions_str, dim_options, min_max):
+-        dimensions = {}
+-        for i, name in enumerate(dimensions_str):
+-            dimensions.update({name: StateDimension(name,i,dim_options[i], min_max[i])})
+-        return dimensions
++        return {name: StateDimension(name, i, dim_options[i], min_max[i]) for i, name in enumerate(dimensions_str)}
+ 
+     def _process_dimensions(self):
+-        n = 1
+-        grid_shape = []
+-        for dim in self.dimensions.values():
+-            n_dim = dim.options['Num PLP']
+-            n = n*n_dim
+-            grid_shape.append(n_dim)
+-        self.grid_shape = tuple(grid_shape)
+-        self.n_points = n
++        shape = [dim.options["Num PLP"] for dim in self.dimensions.values()]
++        self.grid_shape = tuple(shape)
++        self.n_points = int(np.prod(shape))
++
++    def dirichlet_mask(self):
++        """1 at Dirichlet boundary nodes (spatial shape, broadcast over time), else None."""
++        spatial = self.grid_shape[1:]
++        if not spatial:
++            return None
++        mask = np.zeros(spatial)
++        any_d = False
++        for dim, (left, right) in self.bc.items():
++            ax = self.axes_map[dim] - 1
++            idx = [slice(None)] * len(spatial)
++            if left.is_dirichlet:
++                idx[ax] = 0
++                mask[tuple(idx)] = 1.0
++                any_d = True
++            if right.is_dirichlet:
++                idx[ax] = -1
++                mask[tuple(idx)] = 1.0
++                any_d = True
++        return jnp.asarray(mask) if any_d else None
+ 
+     def __neg__(self): return -self.sym
+-
+     def __add__(self, other): return self.sym + other
+-
+     def __radd__(self, other): return other + self.sym
+-
+     def __sub__(self, other): return self.sym - other
+-
+     def __rsub__(self, other): return other - self.sym
+-
+     def __mul__(self, other): return self.sym * other
+-
+     def __rmul__(self, other): return other * self.sym
+ 
++
+ class DerivativeAccessor:
+     def __init__(self, state_name, dimensions):
+         self.state_name = state_name
+@@ -310,69 +465,63 @@ class DerivativeAccessor:
+ 
+     def __getitem__(self, key):
+         for dim in key:
+-            if dim not in self.valid_dims:
+-                raise ValueError(f"Dimension '{dim}' not valid. Valid: {self.valid_dims}")
++            if dim not in self.valid_dims or dim == "t":
++                raise ValueError(f"Dimension '{dim}' not valid. Valid: {list(self.valid_dims)}")
+         key = "".join(sorted(key))
+         return sp.Symbol(f"{self.state_name}_d_{key}")
+ 
++
+ class StateDimension:
+     def __init__(self, name, axes_map, dim_options, min_max):
+         self.name = name
+         self.axes_map = axes_map
++        self.options = {"Num PLP": 100, "Num DLP": 10, "Min Max": min_max}
++        self.options.update(dim_options or {})
+ 
+-        self.options = {}
+-        self._set_options(dim_options, min_max)
+-
+-    def _set_options(self, options_dict, min_max):
+-        self.options = {'Num PLP': 100, 'Num DLP': 10,'Min Max':min_max}
+-        self.options.update(options_dict)
+ 
++# ------------------------------------------------------------------------------------------------------- solver
+ class Solver:
+-    def __init__(self, network: Network,solver, solver_options={}):
+-        self._set_options(solver_options)
+-        if solver == 'l-bfgs':
+-            import optax
+-            import optax.tree
+-
+-            def run_opt(init_params, fun, opt, max_iter, tol):
+-                value_and_grad_fun = optax.value_and_grad_from_state(fun)
+-
+-                def step(carry):
+-                    params, state = carry
+-                    value, grad = value_and_grad_fun(params, state=state)
+-                    updates, state = opt.update(
+-                        grad, state, params, value=value, grad=grad, value_fn=fun
+-                    )
+-                    params = optax.apply_updates(params, updates)
+-                    return params, state
+-
+-                def continuing_criterion(carry):
+-                    _, state = carry
+-                    iter_num = optax.tree.get(state, 'count')
+-                    grad = optax.tree.get(state, 'grad')
+-                    err = optax.tree.norm(grad)
+-                    return (iter_num == 0) | ((iter_num < max_iter) & (err >= tol))
+-
+-                init_carry = (init_params, opt.init(init_params))
+-                final_params, final_state = jax.lax.while_loop(
+-                    continuing_criterion, step, init_carry
+-                )
+-                return final_params, final_state
+-
+-            self.opt = optax.lbfgs()
+-
+-            self.run_opt = run_opt
++    def __init__(self, network: Network, solver="l-bfgs", solver_options=None):
++        self._set_options(solver_options or {})
++        if solver != "l-bfgs":
++            raise NotImplementedError(f"solver '{solver}'")
++        import optax
++        import optax.tree
++
++        def run_opt(init_params, fun, opt, max_iter, tol):
++            value_and_grad_fun = optax.value_and_grad_from_state(fun)
++
++            def step(carry):
++                params, state = carry
++                value, grad = value_and_grad_fun(params, state=state)
++                updates, state = opt.update(grad, state, params, value=value, grad=grad, value_fn=fun)
++                return optax.apply_updates(params, updates), state
++
++            def continuing(carry):
++                _, state = carry
++                it = optax.tree.get(state, "count")
++                err = optax.tree.norm(optax.tree.get(state, "grad"))
++                return (it == 0) | ((it < max_iter) & (err >= tol))
++
++            return jax.lax.while_loop(continuing, step, (init_params, opt.init(init_params)))
++
++        self.opt = optax.lbfgs()
++        self.run_opt = run_opt
++        self.network = network
+         self.obj_func = network.obj_func
+ 
+-
+     def _set_options(self, options_dict):
+-        default_options = {'atol':1e-6, 'maxiter':10000}
+-        options_dict.update(default_options)
+-        self.max_iter = options_dict['maxiter']
+-        self.tol = options_dict['atol']
+-
+-
+-    def fit(self, x0, data):
+-        obj_func = lambda x: self.obj_func(x,data)
+-        final_params, _ = self.run_opt(x0, obj_func, self.opt, max_iter=self.max_iter, tol=self.tol)
+-        return final_params
+\ No newline at end of file
++        options = {"atol": 1e-6, "maxiter": 10000}
++        options.update(options_dict)  # the caller's settings win over the defaults
++        self.options = options
++        self.max_iter = options["maxiter"]
++        self.tol = options["atol"]
++
++    def fit(self, x0, data=None):
++        import optax.tree
++        fun = lambda x: self.obj_func(x, data)
++        final, state = self.run_opt(jnp.asarray(x0), fun, self.opt, max_iter=self.max_iter, tol=self.tol)
++        self.result = {"iterations": int(optax.tree.get(state, "count")),
++                       "grad_norm": float(optax.tree.norm(optax.tree.get(state, "grad"))),
++                       "loss": float(fun(final))}
++        return final
+diff --git a/src/__init__.py b/src/__init__.py
+new file mode 100644
+index 0000000..e104869
+--- /dev/null
++++ b/src/__init__.py
+@@ -0,0 +1,5 @@
++from .PhysicalNetwork import Network, Solver, Inputs, Ops
++from .boundary import Dirichlet, Neumann, Periodic, Extrapolate
++from . import transforms
++
++__all__ = ["Network", "Solver", "Inputs", "Ops", "Dirichlet", "Neumann", "Periodic", "Extrapolate", "transforms"]
+diff --git a/src/boundary.py b/src/boundary.py
+new file mode 100644
+index 0000000..3fd6993
+--- /dev/null
++++ b/src/boundary.py
+@@ -0,0 +1,123 @@
++"""Boundary conditions for the finite-difference operators.
++
++Every spatial derivative is a second-order central difference over the node values plus one ghost value beyond each
++end of the grid. A boundary condition supplies that ghost value, so the same stencil applies at every node and the
++condition can be anything that determines the ghost: a fixed value, a gradient, periodicity, or extrapolation.
++
++Values may be constants or callables ``g(t, theta, inputs)``. ``t`` is the array of times being evaluated (the time
++axis of the field), ``theta`` the parameters and constants, and ``inputs`` the external inputs evaluated at ``t``. The
++callable returns a scalar, an array of shape ``(len(t),)``, or anything that broadcasts to the boundary slice of the
++field. Callables must be JAX-traceable.
++
++Grid convention: nodes include both ends of the domain, ``linspace(min, max, n)``, spacing ``h = (max - min)/(n - 1)``.
++
++Conditions
++----------
++Extrapolate()   No condition; the ghost is the quadratic extrapolation of the first three nodes, so the first
++                derivative at the boundary is the second-order one-sided difference. The default.
++Dirichlet(g)    u = g at the boundary node. The node stays an unknown; collocation replaces its defect with the
++                residual u - g, and the forward solver drives it with dg/dt.
++Neumann(g)      du/dn = g in the coordinate direction (d/dz, not the outward normal): ghost = u_1 - 2 h g on the
++                left, u_{n-2} + 2 h g on the right. Second-order accurate.
++Periodic()      The two end nodes are the same point: left ghost = u_{n-2}, right ghost = u_1.
++"""
++
++from __future__ import annotations
++
++from typing import Callable, Optional, Union
++
++import jax.numpy as jnp
++
++Value = Union[float, Callable]
++
++
++def _evaluate(value, t, theta, inputs):
++    return value(t, theta, inputs) if callable(value) else value
++
++
++def _to_boundary_shape(v, a):
++    """Broadcast a boundary value to the boundary slice of ``a`` (a has the differentiated axis last, time first)."""
++    target = a[..., 0].shape
++    v = jnp.asarray(v, dtype=a.dtype)
++    if v.ndim == 1 and v.shape[0] == target[0] and len(target) > 1:  # one value per time
++        v = v.reshape((target[0],) + (1,) * (len(target) - 1))
++    return jnp.broadcast_to(v, target)[..., None]
++
++
++class BoundaryCondition:
++    """Base class. ``ghost`` returns the value one spacing beyond the boundary, shape ``a[..., :1]``."""
++
++    is_dirichlet = False
++
++    def ghost(self, a, side: str, h: float, t, theta, inputs):
++        raise NotImplementedError
++
++    def __repr__(self):
++        return type(self).__name__ + "()"
++
++
++class Extrapolate(BoundaryCondition):
++    def ghost(self, a, side, h, t, theta, inputs):
++        if side == "left":
++            return 3.0 * a[..., 0:1] - 3.0 * a[..., 1:2] + a[..., 2:3]
++        return 3.0 * a[..., -1:] - 3.0 * a[..., -2:-1] + a[..., -3:-2]
++
++
++class Dirichlet(BoundaryCondition):
++    is_dirichlet = True
++
++    def __init__(self, value: Value):
++        self.value = value
++
++    def boundary_value(self, a, t, theta, inputs):
++        return _to_boundary_shape(_evaluate(self.value, t, theta, inputs), a)
++
++    def ghost(self, a, side, h, t, theta, inputs):
++        g = self.boundary_value(a, t, theta, inputs)
++        if side == "left":
++            return 3.0 * g - 3.0 * a[..., 1:2] + a[..., 2:3]
++        return 3.0 * g - 3.0 * a[..., -2:-1] + a[..., -3:-2]
++
++    def __repr__(self):
++        return f"Dirichlet({self.value!r})"
++
++
++class Neumann(BoundaryCondition):
++    def __init__(self, value: Value):
++        self.value = value
++
++    def ghost(self, a, side, h, t, theta, inputs):
++        g = _to_boundary_shape(_evaluate(self.value, t, theta, inputs), a)
++        if side == "left":
++            return a[..., 1:2] - 2.0 * h * g
++        return a[..., -2:-1] + 2.0 * h * g
++
++    def __repr__(self):
++        return f"Neumann({self.value!r})"
++
++
++class Periodic(BoundaryCondition):
++    def ghost(self, a, side, h, t, theta, inputs):
++        if side == "left":
++            return a[..., -2:-1]
++        return a[..., 1:2]
++
++
++def central_difference(a, order: int, h: float, left_ghost, right_ghost):
++    """Derivative of ``a`` along its last axis at every node, from the padded array."""
++    p = jnp.concatenate([left_ghost, a, right_ghost], axis=-1)
++    if order == 1:
++        return (p[..., 2:] - p[..., :-2]) / (2.0 * h)
++    if order == 2:
++        return (p[..., 2:] - 2.0 * p[..., 1:-1] + p[..., :-2]) / h ** 2
++    raise NotImplementedError("derivatives above second order per dimension are not implemented")
++
++
++def as_pair(bc: Optional[Union[BoundaryCondition, tuple]]):
++    """Accept one condition for both sides or a (left, right) pair."""
++    if bc is None:
++        return Extrapolate(), Extrapolate()
++    if isinstance(bc, BoundaryCondition):
++        return bc, bc
++    left, right = bc
++    return (left or Extrapolate()), (right or Extrapolate())
+diff --git a/src/forward.py b/src/forward.py
+new file mode 100644
+index 0000000..8277cbd
+--- /dev/null
++++ b/src/forward.py
+@@ -0,0 +1,99 @@
++"""Forward solve of a Network's equations by the method of lines, with diffrax.
++
++The right-hand side is the same ``node_rhs`` the collocation uses, evaluated one time at a time, so a forward solve
++and a collocation fit share one definition of the physics. Uses:
++
++* initial guesses for the collocation states (``ForwardSolver.initial_guess``)
++* forward simulation for a given parameter set (``ForwardSolver.solve``)
++* single shooting: wrap ``solve`` in a loss and differentiate through it (diffrax supports reverse-mode AD)
++
++Dirichlet nodes follow their boundary value: their time derivative is dg/dt, taken with jax.jvp, and the initial
++state is set to g(t0) there.
++
++Inputs that switch abruptly (for example a current turned off) should be listed in ``jump_ts`` so the step-size
++controller restarts at the discontinuity instead of stepping across it.
++"""
++
++import jax
++import jax.numpy as jnp
++from jax.flatten_util import ravel_pytree
++
++import diffrax
++
++
++class ForwardSolver:
++    def __init__(self, network, solver=None, rtol=1e-8, atol=1e-10, max_steps=100_000, jump_ts=None):
++        self.net = network
++        self.solver = solver if solver is not None else diffrax.Kvaerno5()
++        self.rtol, self.atol, self.max_steps = rtol, atol, max_steps
++        self.jump_ts = None if jump_ts is None else jnp.asarray(jump_ts, dtype=float)
++
++    # ------------------------------------------------------------------------------ helpers
++    def _dirichlet_sides(self):
++        for s, st in self.net.states.items():
++            for dim, (left, right) in st.bc.items():
++                for side, cond in (("left", left), ("right", right)):
++                    if cond.is_dirichlet:
++                        yield s, st.axes_map[dim], side, cond
++
++    def _boundary(self, X, s, axis, side, cond, t, theta):
++        tt = jnp.reshape(t, (1,))
++        a = jnp.moveaxis(X[s], axis, -1)
++        return cond.boundary_value(a, tt, theta, self.net.inputs.at(tt))
++
++    def _set_slice(self, arr, axis, side, value):
++        a = jnp.moveaxis(arr, axis, -1)
++        a = a.at[..., 0:1].set(value) if side == "left" else a.at[..., -1:].set(value)
++        return jnp.moveaxis(a, -1, axis)
++
++    def initial_state(self, theta, X0=None):
++        """X at t0 (each with a length-1 time axis), from X0 or the network's initial conditions."""
++        net = self.net
++        t0 = net.t_nodes[:1]
++        X = {}
++        for s, st in net.states.items():
++            if X0 is not None and s in X0:
++                x0 = jnp.asarray(X0[s], dtype=float)
++            elif s in net.initial_conditions:
++                v = net.initial_conditions[s]
++                x0 = jnp.asarray(v(theta, net.inputs.at(t0)) if callable(v) else v, dtype=float)
++            else:
++                raise ValueError(f"no initial state for '{s}': pass X0 or set an initial condition")
++            X[s] = jnp.broadcast_to(x0, st.grid_shape[1:])[None, ...]
++        for s, axis, side, cond in self._dirichlet_sides():
++            X[s] = self._set_slice(X[s], axis, side, self._boundary(X, s, axis, side, cond, t0[0], theta))
++        return X
++
++    # ------------------------------------------------------------------------------ solve
++    def solve(self, theta, X0=None, t_eval=None):
++        """Integrate from the first time node. theta: estimated parameters in physical units (constants are added).
++
++        Returns each state with the time axis first, at ``t_eval`` (default: the network's time nodes).
++        """
++        net = self.net
++        theta = net._theta_full(theta)
++        t_eval = net.t_nodes if t_eval is None else jnp.asarray(t_eval, dtype=float)
++        X_init = self.initial_state(theta, X0)
++        y0, unravel = ravel_pytree(X_init)
++        sides = list(self._dirichlet_sides())
++
++        def f(t, y, args):
++            X = unravel(y)
++            Xd = net.node_rhs(jnp.reshape(t, (1,)), X, theta)
++            for s, axis, side, cond in sides:
++                _, dg = jax.jvp(lambda tt: self._boundary(X, s, axis, side, cond, tt, theta), (t,),
++                                (jnp.ones_like(t),))
++                Xd[s] = self._set_slice(Xd[s], axis, side, dg)
++            return ravel_pytree(Xd)[0]
++
++        controller = diffrax.PIDController(rtol=self.rtol, atol=self.atol, jump_ts=self.jump_ts)
++        sol = diffrax.diffeqsolve(diffrax.ODETerm(f), self.solver, t0=t_eval[0], t1=t_eval[-1], dt0=None, y0=y0,
++                                  saveat=diffrax.SaveAt(ts=t_eval), stepsize_controller=controller,
++                                  max_steps=self.max_steps)
++        frames = jax.vmap(unravel)(sol.ys)
++        return {s: frames[s][:, 0, ...] for s in net.states}
++
++    def initial_guess(self, theta, X0=None):
++        """Decision vector for the collocation: the given parameters and the forward-solved states."""
++        X = self.solve(theta, X0)
++        return self.net._vec_to_flat(X, theta)
+diff --git a/src/transforms.py b/src/transforms.py
+new file mode 100644
+index 0000000..d261dd1
+--- /dev/null
++++ b/src/transforms.py
+@@ -0,0 +1,83 @@
++"""Parameter transforms: the optimizer works on an unconstrained variable z, the physics sees theta = forward(z).
++
++Parameters that span many orders of magnitude or have bounds converge much better this way (for example a
++diffusivity of 1e-9 m^2/s through Log, or a fraction in (0, 1) through Logit).
++
++Each transform may carry a scale: Log(scale=1e-9) means theta = 1e-9 * exp(z), so z is order one at the expected value.
++"""
++
++from __future__ import annotations
++
++import jax.numpy as jnp
++
++
++class Transform:
++    def forward(self, z):
++        raise NotImplementedError
++
++    def inverse(self, theta):
++        raise NotImplementedError
++
++
++class Identity(Transform):
++    def __init__(self, scale: float = 1.0):
++        self.scale = scale
++
++    def forward(self, z):
++        return self.scale * z
++
++    def inverse(self, theta):
++        return theta / self.scale
++
++
++class Log(Transform):
++    """theta = scale * exp(z): positive parameters."""
++
++    def __init__(self, scale: float = 1.0):
++        self.scale = scale
++
++    def forward(self, z):
++        return self.scale * jnp.exp(z)
++
++    def inverse(self, theta):
++        return jnp.log(theta / self.scale)
++
++
++class Bounded(Transform):
++    """theta = lo + (hi - lo) * sigmoid(z): parameters with hard bounds."""
++
++    def __init__(self, lo: float, hi: float):
++        if not hi > lo:
++            raise ValueError("Bounded needs hi > lo")
++        self.lo, self.hi = lo, hi
++
++    def forward(self, z):
++        return self.lo + (self.hi - self.lo) / (1.0 + jnp.exp(-z))
++
++    def inverse(self, theta):
++        s = (theta - self.lo) / (self.hi - self.lo)
++        return jnp.log(s / (1.0 - s))
++
++
++def Logit():
++    """theta in (0, 1)."""
++    return Bounded(0.0, 1.0)
++
++
++def make(spec) -> Transform:
++    """Build a transform from an instance, None, 'identity', 'log', 'logit' or ('bounded', lo, hi)."""
++    if spec is None:
++        return Identity()
++    if isinstance(spec, Transform):
++        return spec
++    if isinstance(spec, str):
++        key = spec.lower()
++        if key == "identity":
++            return Identity()
++        if key == "log":
++            return Log()
++        if key == "logit":
++            return Logit()
++    if isinstance(spec, (tuple, list)) and len(spec) == 3 and str(spec[0]).lower() == "bounded":
++        return Bounded(float(spec[1]), float(spec[2]))
++    raise ValueError(f"unknown transform {spec!r}")
+diff --git a/tests/__init__.py b/tests/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/src_old_oscillator.py b/tests/src_old_oscillator.py
+new file mode 100644
+index 0000000..630ee87
+--- /dev/null
++++ b/tests/src_old_oscillator.py
+@@ -0,0 +1,28 @@
++"""Oscillator data for the tests, without the plotting imports of src_old/generateData.py."""
++
++import numpy as np
++
++
++def oscillator_data(m=1.0, mu=4.0, k=400.0, seed=0):
++    d, w0 = mu / 2, np.sqrt(k)
++    w = np.sqrt(w0 ** 2 - d ** 2)
++    phi = np.arctan(-d / w)
++    A = 1 / (2 * np.cos(phi))
++
++    def y(t):
++        return np.exp(-d * t) * 2 * A * np.cos(phi + w * t)
++
++    rng = np.random.default_rng(seed)
++    t_data = np.linspace(0, 1 / 3, 11)
++    y_data = y(t_data) + rng.normal(0, 1e-3, t_data.size)
++    t_phys = np.linspace(0, 1, 31)
++
++    # Crank-Nicolson forward solve with the initial-guess parameters, as in the original example
++    mu_g, k_g, dt = 3.5, 390.0, t_phys[1] - t_phys[0]
++    Am = np.array([[1, -dt / 2], [k_g * dt / 2 * m, mu_g * dt / 2 * m + 1]])
++    Bm = np.array([[1, dt / 2], [-k_g * dt / 2 * m, 1 - mu_g * dt / 2 * m]])
++    X = np.zeros((2, t_phys.size))
++    X[:, 0] = [1, 0]
++    for i in range(t_phys.size - 1):
++        X[:, i + 1] = np.linalg.solve(Am, Bm @ X[:, i])
++    return t_data, y_data, t_phys, X
+diff --git a/tests/test_network.py b/tests/test_network.py
+new file mode 100644
+index 0000000..b9a57e7
+--- /dev/null
++++ b/tests/test_network.py
+@@ -0,0 +1,190 @@
++"""Tests for the general PDE collocation method. Run from the repository root:  python -m pytest tests -q"""
++
++import numpy as np
++import pytest
++import jax
++
++jax.config.update("jax_enable_x64", True)
++import jax.numpy as jnp  # noqa: E402
++
++from src.PhysicalNetwork import Network, Ops, Solver  # noqa: E402
++from src.boundary import Dirichlet, Extrapolate, Neumann, Periodic  # noqa: E402
++from src import transforms as tr  # noqa: E402
++
++
++# --------------------------------------------------------------------------------------------- helpers
++def one_d_network(n_z, n_t=3, z_range=(0.0, 1.0), t_range=(0.0, 1.0), options=None):
++    net = Network(options or {})
++    net.create_states(["U"], [["t", "z"]], [[list(t_range), list(z_range)]], [{"Num PLP": n_t, "Num DLP": 0}],
++                      [{"Num PLP": n_t}, {"Num PLP": n_z}])
++    net.set_grid()
++    return net
++
++
++def derivative_error(bc, f, df, d2f, order, n, where="all"):
++    net = one_d_network(n)
++    z = jnp.asarray(net.coords["z"])
++    U = jnp.tile(f(z), (3, 1))
++    ops = Ops(net, net.t_nodes, {}, {})
++    d = ops.d(U, "z" * order, like="U", bc={"z": bc(z)})[0]
++    err = jnp.abs(d - (df if order == 1 else d2f)(z))
++    if where == "interior":
++        err = err[1:-1]
++    elif where == "boundary":
++        err = err[jnp.array([0, -1])]
++    return float(jnp.max(err))
++
++
++f = lambda z: jnp.sin(z) + z ** 2
++df = lambda z: jnp.cos(z) + 2 * z
++d2f = lambda z: -jnp.sin(z) + 2.0
++
++
++def rate(bc, order, where="all", n=21):
++    return np.log2(derivative_error(bc, f, df, d2f, order, n, where)
++                   / derivative_error(bc, f, df, d2f, order, 2 * n - 1, where))
++
++
++@pytest.mark.parametrize("name,bc", [
++    ("extrapolate", lambda z: Extrapolate()),
++    ("neumann", lambda z: (Neumann(float(df(z[0]))), Neumann(float(df(z[-1]))))),
++    ("dirichlet", lambda z: (Dirichlet(float(f(z[0]))), Dirichlet(float(f(z[-1]))))),
++])
++def test_first_derivative_second_order_everywhere(name, bc):
++    assert rate(bc, 1) > 1.8, name
++
++
++@pytest.mark.parametrize("name,bc", [
++    ("extrapolate", lambda z: Extrapolate()),
++    ("neumann", lambda z: (Neumann(float(df(z[0]))), Neumann(float(df(z[-1]))))),
++    ("dirichlet", lambda z: (Dirichlet(float(f(z[0]))), Dirichlet(float(f(z[-1]))))),
++])
++def test_second_derivative_orders(name, bc):
++    """Second order in the interior. At the boundary node the ghost-node second derivative is first order
++    pointwise (Neumann: error h u'''/3), which still gives a second-order solution: see the forward heat test.
++    At a Dirichlet node it is never used, since the node's equation is replaced by u = g."""
++    assert rate(bc, 2, "interior") > 1.8, name
++    if name == "neumann":
++        assert rate(bc, 2, "boundary") > 0.9
++
++
++def test_periodic_derivatives():
++    g, dg, d2g = (lambda z: jnp.sin(2 * jnp.pi * z), lambda z: 2 * jnp.pi * jnp.cos(2 * jnp.pi * z),
++                  lambda z: -(2 * jnp.pi) ** 2 * jnp.sin(2 * jnp.pi * z))
++    for order in (1, 2):
++        e1 = derivative_error(lambda z: Periodic(), g, dg, d2g, order, 41)
++        e2 = derivative_error(lambda z: Periodic(), g, dg, d2g, order, 81)
++        assert np.log2(e1 / e2) > 1.9
++
++
++def test_transforms_round_trip():
++    for t, v in [(tr.Log(1e-9), 3e-9), (tr.Logit(), 0.3), (tr.Bounded(-2, 5), 1.0), (tr.Identity(10.0), 7.0)]:
++        assert abs(float(t.forward(t.inverse(v))) / v - 1) < 1e-12
++
++
++# ------------------------------------------------------------------------------------ original interface
++def test_oscillator_and_solver_options():
++    """The original example's setup, with the time range stated consistently."""
++    from tests.src_old_oscillator import oscillator_data
++    t_data, y_data, t_phys, guess = oscillator_data()
++    model = Network({"dt": 1 / 30})
++    model.create_states(["X", "V"], [["t"], ["t"]], [[[0, 1]], [[0, 1]]],
++                        [{"Num PLP": 31, "Num DLP": 11}, {"Num PLP": 31, "Num DLP": 0}], [{"Num PLP": 31}])
++    model.create_parameters(["mu", "k"])
++    model.set_grid()
++    model.set_physics_equation("X", lambda: 1 * model.states["V"])
++    model.set_physics_equation("V", lambda: -model.parameters["mu"] * model.states["V"]
++                               - model.parameters["k"] * model.states["X"])
++    model.discretize()
++    solver = Solver(model, "l-bfgs", {"maxiter": 25000})
++    assert solver.max_iter == 25000 and model.options["dt"] == 1 / 30
++    x0 = jnp.concatenate([jnp.array([3.5, 390.0]), guess.flatten()])
++    p = solver.fit(x0, {"X": y_data, "V": []})
++    assert abs(float(p[0]) / 4 - 1) < 0.02 and abs(float(p[1]) / 400 - 1) < 0.01, p[:2]
++
++
++# ------------------------------------------------------------------------- heat equation, sympy interface
++def heat_model(D_init_transform="log", n_z=21, n_t=41, t_end=0.5):
++    net = one_d_network(n_z, n_t, t_range=(0.0, t_end))
++    net.create_parameters(["D"], transforms={"D": D_init_transform})
++    net.set_physics_equation("U", lambda: net.parameters["D"] * net.states["U"].derivative["zz"])
++    net.set_boundary_condition("U", "z", (Dirichlet(0.0), Neumann(0.0)))
++    z = net.coords["z"]
++    net.set_initial_condition("U", jnp.sin(jnp.pi * z / 2))
++    net.discretize()
++    return net
++
++
++def heat_exact(D, t, z):
++    return np.exp(-D * np.pi ** 2 / 4 * t)[:, None] * np.sin(np.pi * np.asarray(z) / 2)[None, :]
++
++
++def test_forward_solver_heat_equation_second_order():
++    from src.forward import ForwardSolver
++    errs = []
++    for n_z in (21, 41):
++        net = heat_model(n_z=n_z)
++        X = ForwardSolver(net).solve({"D": 0.5})["U"]
++        errs.append(np.max(np.abs(np.asarray(X) - heat_exact(0.5, np.asarray(net.t_nodes), net.coords["z"]))))
++    assert errs[1] < 1e-4 and np.log2(errs[0] / errs[1]) > 1.8, errs
++
++
++def test_heat_inverse_from_surface_observation():
++    """Recover D from u(1, t) alone, observed between collocation nodes; Dirichlet + Neumann conditions."""
++    from src.forward import ForwardSolver
++    D_true = 0.5
++    net = heat_model()
++    t_obs = np.linspace(0.013, 0.49, 37)  # deliberately off the time nodes
++    y_obs = heat_exact(D_true, t_obs, [1.0])[:, 0]
++    net.add_observation("surface", lambda t, X, th, u, ops: X["U"][:, -1], t_obs, y_obs)
++    x0 = ForwardSolver(net).initial_guess({"D": 0.3})
++    p = Solver(net, "l-bfgs", {"maxiter": 5000, "atol": 1e-12}).fit(x0)
++    X, th = net._flat_to_vec(p)
++    assert abs(float(th["D"]) / D_true - 1) < 0.01, float(th["D"])  # spatial grid error ~h^2 remains
++
++
++# ----------------------------------------- nonlinear diffusion: callable equation, flux condition, inputs, constants
++def nonlinear_model(time_grid):
++    """u_t = D d^2 phi(u)/dz^2, phi(u) = u + u^3; u(0) = u_b; D dphi/dz(1) = -q(t) (a time-varying flux input)."""
++    n_t = len(time_grid)
++    net = one_d_network(21, n_t, t_range=(float(time_grid[0]), float(time_grid[-1])),
++                        options={"time grid": time_grid})
++    net.create_parameters(["D"], transforms={"D": tr.Log(1.0)})
++    net.set_constants({"u_b": 0.5})
++    ts = np.linspace(0.0, 1.0, 401)
++    net.set_inputs({"q": (ts, 0.8 * np.exp(-((ts - 0.15) / 0.05) ** 2))})
++    phi = lambda u: u + u ** 3
++    flux_bc = (Dirichlet(lambda t, th, u: phi(th["u_b"])), Neumann(lambda t, th, u: -u["q"] / th["D"]))
++
++    def rhs(t, X, th, u, ops):
++        return th["D"] * ops.d(phi(X["U"]), "zz", like="U", bc={"z": flux_bc})
++
++    net.set_physics_equation("U", rhs)
++    net.set_boundary_condition("U", "z", (Dirichlet(lambda t, th, u: th["u_b"]), Extrapolate()))
++    net.set_initial_condition("U", lambda th, u: jnp.full(21, th["u_b"]))
++    net.discretize()
++    return net
++
++
++def test_nonlinear_flux_problem_recovers_D():
++    from src.forward import ForwardSolver
++    D_true = 0.8
++    fine = np.linspace(0.0, 0.6, 601)
++    truth = nonlinear_model(fine)
++    U = ForwardSolver(truth).solve({"D": D_true})["U"]
++    t_obs = fine[5::12]
++    y_obs = np.log(np.asarray(U)[5::12, -1])  # a nonlinear function of the surface value
++
++    # Non-uniform: dt 0.005 then 0.01. A coarser grid (dt 0.0067 then 0.02) also reaches D = 0.8001, but L-BFGS
++    # needs ~40k iterations there, so the test keeps the faster grid.
++    grid = np.concatenate([np.linspace(0.0, 0.3, 61), np.linspace(0.3, 0.6, 32)[1:]])
++    net = nonlinear_model(grid)
++    net.add_observation("log surface", lambda t, X, th, u, ops: jnp.log(X["U"][:, -1]), t_obs, y_obs)
++    x0 = ForwardSolver(net).initial_guess({"D": 0.5})
++    p = Solver(net, "l-bfgs", {"maxiter": 8000, "atol": 1e-12}).fit(x0)
++    X, th = net._flat_to_vec(p)
++    assert abs(float(th["D"]) / D_true - 1) < 5e-3, float(th["D"])
++    # Dirichlet and initial conditions are penalties (weights bc_weight, ic_weight), so they hold to the level of
++    # the rest of the loss rather than exactly.
++    terms = {k: float(v) for k, v in net.loss_terms(p).items()}
++    assert terms["boundary"] < 1e-2 * terms["physics"] + 1e-10 and terms["initial"] < 1e-10, terms
+-- 
+2.43.0
+

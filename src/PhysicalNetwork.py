@@ -1,6 +1,9 @@
 import jax
 import jax.numpy as jnp
+import jax.scipy
 import warnings
+
+import numpy as np
 from sympy.utilities.lambdify import lambdify
 from collections import Counter
 
@@ -33,7 +36,7 @@ class Network:
             states_map = {}
             states_ind = 0
         for i, st in enumerate(name):
-            states[st] = StateVariable(st, dimensions_list[i], min_max[i], state_options[i], dim_options)
+            states[st] = StateVariable(st, dimensions_list[i], min_max[i], state_options[i], dim_options[i])
             states_map.update({st: states_ind+i})
 
         self.states = states
@@ -43,19 +46,11 @@ class Network:
         for name in names:
             self.parameters[name] = sp.Symbol(name)
 
-    def set_grid(self):
-        grid_dict = {}
-        for key, state in self.states.items():
-            for name, dim in state.dimensions.items():
-                grid_dict.update({dim:{'n':dim.options['Num PLP'],'spacing':(dim.options['Min Max'][1]-dim.options['Min Max'][0])/dim.options['Num PLP']}})
-        self.grid = grid_dict
-        self._create_derivative_operators()
-
     def _create_derivative_operators(self):
-        for dim, props in self.grid.items():
+        for dim, props in self.mesh.grid.items():
             n = props['n']
             dx = props['spacing']
-            if dim.name is not 't':
+            if dim is not 't':
 
                 # 1st Order (Central Difference)
                 D1 = jnp.zeros((n, n))
@@ -86,7 +81,7 @@ class Network:
                 D2 = D2.at[-1, -2].set(1 / (dx ** 2))
                 D2 = D2.at[-1, -1].set(-2 / (dx ** 2))
 
-                self.operators[dim.name] = {1: D1, 2: D2}
+                self.operators[dim] = {1: D1, 2: D2}
 
                 print(f"Created derivative operators for '{dim}': {n}x{n} matrices")
 
@@ -190,9 +185,11 @@ class Network:
         self.physics_error = physics_loss
 
     def _flat_to_vec(self, x):
+
         X = {}
         ind = 0
         theta = {}
+
         for sym in self.parameters.keys():
             theta.update({sym: x[ind]})
             ind = ind + 1
@@ -206,32 +203,83 @@ class Network:
             ind += n_points
         return X, theta
 
-    def data_error(self, X_dict, data_dict):
+    # def data_error(self, X_dict, data_dict):
+    #     data_loss = 0.0
+    #
+    #     for state_name, true_data in data_dict.items():
+    #         n_dlp = self.states[state_name].options['Num DLP']
+    #         if n_dlp == 0:
+    #             continue
+    #         physics_state = X_dict[state_name]
+    #
+    #         P = self.mesh.P
+    #         test = 1
+    #         # if predicted_data.shape != true_data.shape:
+    #         #     raise ValueError(
+    #         #         f"Shape mismatch in data_error for state '{state_name}'. "
+    #         #         f"Interpolated data has shape {predicted_data.shape}, "
+    #         #         f"but training data has shape {true_data.shape}."
+    #         #     )
+    #
+    #             # 4. Compute the loss
+    #         data_loss += jnp.sum(jnp.square(predicted_data - true_data))
+    #
+    #     return data_loss
 
+    def data_error(self, X_dict, data_dict):
+        """
+        Correct sequential interpolation with P as (n_physics, n_data)
+        """
         data_loss = 0.0
 
         for state_name, true_data in data_dict.items():
+            physics_state = X_dict[state_name]  # (31, 50)
 
-            n_dlp = self.states[state_name].options['Num DLP']
+            state = self.states[state_name]
+            dims = list(state.dimensions.keys())  # ['t', 'x']
 
-            if n_dlp == 0:
+            U = physics_state
+            if self.states[state_name].options['Num DLP'] == 0:
                 continue
+            # Interpolate in each dimension
+            for dim_idx, dim_name in enumerate(dims):
+                if dim_name not in self.mesh.P[state_name]:
+                    continue
+                if self.mesh.P[state_name][dim_name].size == 0:
+                    continue
+                P = self.mesh.P[state_name][dim_name]  # (n_phys, n_data) e.g., (31, 11)
 
-            predicted_slice = X_dict[state_name][:n_dlp, ...]
+                # Move target dimension to front
+                U = jnp.moveaxis(U, dim_idx, 0)  # (31, 50)
 
+                # Reshape to 2D for matrix multiply
+                n_phys = U.shape[0]
+                shape_rest = U.shape[1:]  # (50,)
+                U = jnp.reshape(U, (n_phys, -1))  # (31, 50)
 
-            if predicted_slice.shape != true_data.shape:
+                # Multiply: P.T @ U
+                # P.T is (n_data, n_phys) = (11, 31)
+                # U is (n_phys, n_rest) = (31, 50)
+                # Result: (11, 50)
+                U = P.T @ U  # (11, 50)
+
+                # Reshape back
+                n_data = P.shape[1]
+                U = jnp.reshape(U, (n_data,) + shape_rest)  # (11, 50)
+
+                # Move back to original dimension position
+                U = jnp.moveaxis(U, 0, dim_idx)  # (11, 50)
+
+            predicted_data = U
+
+            if predicted_data.shape != true_data.shape:
                 raise ValueError(
-                    f"Shape mismatch in data_error for state '{state_name}'. "
-                    f"Predicted slice has shape {predicted_slice.shape}, "
-                    f"but training data has shape {true_data.shape}."
+                    f"Shape mismatch: {predicted_data.shape} vs {true_data.shape}"
                 )
 
-
-            data_loss += jnp.sum(jnp.square(predicted_slice - true_data))
+            data_loss += jnp.sum(jnp.square(predicted_data - true_data))
 
         return data_loss
-
 
     def obj_func(self, x, data):
 
@@ -268,6 +316,7 @@ class StateVariable:
         self.min_max = min_max
 
         self._set_options(state_options)
+        h=1
 
     def _set_options(self, options_dict):
         self.options = {}
@@ -321,10 +370,11 @@ class StateDimension:
         self.axes_map = axes_map
 
         self.options = {}
-        self._set_options(dim_options, min_max)
+        self._set_options(dim_options)
+        self.domain = min_max
 
-    def _set_options(self, options_dict, min_max):
-        self.options = {'Num PLP': 100, 'Num DLP': 10,'Min Max':min_max}
+    def _set_options(self, options_dict):
+        self.options = {'Num PLP': 100, 'Num DLP': 10}
         self.options.update(options_dict)
 
 class Solver:
@@ -376,3 +426,101 @@ class Solver:
         obj_func = lambda x: self.obj_func(x,data)
         final_params, _ = self.run_opt(x0, obj_func, self.opt, max_iter=self.max_iter, tol=self.tol)
         return final_params
+
+class Mesh:
+    def __init__(self, options_dict):
+        self._set_options(options_dict)
+
+    def _set_options(self, options_dict):
+        default_options = {'atol': 1e-6, 'maxiter': 10000}
+        options_dict.update(default_options)
+        self.options = options_dict
+
+    def build_from_network(self, network):
+        self._create_spacing_dict(network)
+        self.set_grid(network)
+        self._create_interpolator(network)
+        return self
+
+    def _create_spacing_dict(self, network, custom_spacing_physics=None, custom_spacing_data=None):
+        if self.options['spacing'] == 'Regular':
+            spacing_dict_physics = {}
+            spacing_dict_data = {}
+            for key, state in network.states.items():
+                for name, dim in state.dimensions.items():
+                    dim_spacing_physics = jnp.linspace(dim.domain['Physics Min Max'][0],dim.domain['Physics Min Max'][1],dim.options['Num PLP'])
+                    dim_spacing_data = jnp.linspace(dim.domain['Data Min Max'][0],
+                                                       dim.domain['Data Min Max'][1], dim.options['Num DLP'])
+
+                    spacing_dict_physics.update({name: dim_spacing_physics})
+                    spacing_dict_data.update({name: dim_spacing_data})
+        elif self.options['spacing'] == 'Custom':
+            spacing_dict_physics = custom_spacing_physics
+            spacing_dict_data = custom_spacing_data
+        else:
+            raise NotImplementedError("Spacing must be 'Regular' or 'Custom'")
+        # meshgrid = []
+        # for key, dim in spacing_dict_data.items():
+        #         meshgrid.append(dim)
+        # self.meshgrid, null = jnp.meshgrid(*meshgrid)
+        self.spacing_physics = spacing_dict_physics
+        self.spacing_data = spacing_dict_data
+        return spacing_dict_physics, spacing_dict_data
+
+    def set_grid(self, network):
+        grid_dict = {}
+        data_grid_dict = {}
+        for key, state in network.states.items():
+            data_grid_dict.update({key:{}})
+            for name, dim in state.dimensions.items():
+                grid_dict.update({name: {'n': dim.options['Num PLP'], 'spacing': (dim.domain['Physics Min Max'][1] -
+                                                                                 dim.domain['Physics Min Max'][
+                                                                                     0]) / dim.options['Num PLP']}})
+                data_grid_dict[key].update({name: {'n': dim.options['Num DLP'],
+                                             'spacing': (dim.domain['Data Min Max'][1] -
+                                                         dim.domain['Data Min Max'][0]) /
+                                                        dim.options['Num DLP']}})
+                data_grid_dict[key][name].update({'vector':jnp.linspace(dim.domain['Physics Min Max'][0], dim.domain['Physics Min Max'][1],data_grid_dict[key][name]['n'])})
+        self.grid = grid_dict
+        self.data_grid = data_grid_dict
+
+    def _create_interpolator(self, network):
+        P_mat = {}
+        # This needs to be done by state, different states might have different measurement locations,
+        # i.e temperature and velocity but both dependent on the fluid flow with same dimensional status
+        for name, state in network.states.items():
+            P_mat.update({name:{}})
+            for key, X_physics in self.spacing_physics.items():
+                if key in network.states[name].dimensions.keys():
+                    X_data = self.data_grid[name][key]['vector']
+
+                    n_physics = len(X_physics)
+                    n_data = len(X_data)
+
+                    inds = np.searchsorted(X_physics, X_data)
+                    P = np.zeros([n_physics,n_data])
+                    for i in range(n_data):
+                        d1 = X_data[i]
+
+                        p1 = X_physics[inds[i]-1]
+                        p2 = X_physics[inds[i]]
+
+                        A = (d1-p1)/(p2-p1)
+
+                        left = -A + 1
+                        right = A
+
+                        P[inds[i]-1,i] = left
+                        P[inds[i],i] = right
+
+                    P_mat[name].update({key: P})
+        self.P = P_mat
+        return P_mat
+
+
+
+
+
+
+
+

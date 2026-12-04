@@ -3,6 +3,8 @@ import timeit
 import jax
 import matplotlib
 
+from PhysicalNetwork import Mesh
+
 matplotlib.use('TkAgg')
 import matplotlib.pyplot as plt
 import numpy as np
@@ -19,11 +21,11 @@ x_domain = [0, 1]
 n_spatial = 50
 
 
-n_data_points = 61
-n_physics_points = 61
+n_data_points = 101
+n_physics_points = 10001
 
-t_span = [0, 0.5]
-t_data_span = [0, 0.5]
+t_span = [0, 1]
+t_data_span = [0, 1]
 
 # 2. Generate the exact spacing
 dt_physics = (t_span[1] - t_span[0]) / (n_physics_points - 1)
@@ -39,23 +41,23 @@ t_data, u_data, t_physics = burgers.generate_data(
 )
 model = Network({'dt': dt_physics})
 model.p_weight = 1
-model.d_weight = 1
+model.d_weight = 10
+
+# model.create_dimensions(['t'],{'Physics Min Max':t_span,'Data Min Max':t_data_span}, {'Num PLP': n_physics_points, 'Num DLP': n_data_points})
+
 model.create_states(
     ['U'],  # State names
     [['t', 'x']],  # Dimensions for each state
-    [[t_span,[0,1]]],
+    [[{'Physics Min Max':t_span,'Data Min Max':t_data_span},
+     {'Physics Min Max':[0,1],'Data Min Max':[0,1]}]],
     [{'Num PLP': n_physics_points,  # Physics Loss Points in time
       'Num DLP': n_data_points}],  # Data Loss Points in time
-    [{'Num PLP': n_physics_points},  # Time dimension grid
-     {'Num PLP': n_spatial}]  # Spatial dimension grid
+    [{'Num PLP': n_physics_points, 'Num DLP': 101},  # Time dimension grid
+     {'Num PLP': n_spatial, 'Num DLP': n_spatial}]  # Spatial dimension grid
 )
 
 # Create parameter to estimate
 model.create_parameters(['nu'])
-
-# Set up spatial grid
-model.set_grid()
-
 
 def burgers_equation():
     U = model.states['U']
@@ -70,6 +72,14 @@ def burgers_equation():
 model.set_physics_equation('U', burgers_equation)
 model.discretize()
 
+# Set up spatial grid
+mesh = Mesh({'spacing':'Regular'})
+mesh.build_from_network(model)
+
+model.mesh = mesh
+# model.mesh._create_interpolator_scipy(u_data)
+model._create_derivative_operators()
+
 nu_init = 0.015
 
 # Initial state guess: use the initial condition propagated in time
@@ -81,7 +91,7 @@ X_init = {'U': U_init}
 
 x0 = model._vec_to_flat(X_init, theta_init)
 
-data = {'U': u_data}  # shape: (11, 50)
+data = {'U': u_data[0:101,:]}
 
 
 initial_loss = model.obj_func(x0, data)
@@ -145,8 +155,8 @@ ax4 = plt.subplot(2, 3, 4)
 error = np.abs(X_final['U'] - u_exact)
 im3 = ax4.contourf(burgers.x_grid, t_physics, error, levels=20, cmap='Reds')
 ax4.scatter(burgers.x_grid, [t_data[0]] * n_spatial, c='green', s=5, alpha=0.5)
-for t in t_data[1:]:
-    ax4.scatter(burgers.x_grid, [t] * n_spatial, c='green', s=5, alpha=0.5)
+# for t in t_data[1:]:
+#     ax4.scatter(burgers.x_grid, [t] * n_spatial, c='green', s=5, alpha=0.5)
 ax4.set_xlabel('x')
 ax4.set_ylabel('t')
 ax4.set_title('Absolute Error (green = training data)')
