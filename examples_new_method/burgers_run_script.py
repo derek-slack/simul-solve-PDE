@@ -77,6 +77,10 @@ mesh = Mesh({'spacing':'Regular'})
 mesh.build_from_network(model)
 
 model.mesh = mesh
+
+# The data generator uses periodic boundaries; the physics must use the same ones
+from src.boundary import Periodic
+model.set_boundary_condition('U', 'x', Periodic())
 # model.mesh._create_interpolator_scipy(u_data)
 model._create_derivative_operators()
 

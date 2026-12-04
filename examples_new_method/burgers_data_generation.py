@@ -101,13 +101,9 @@ class BurgersEquation:
         t_physics : array, shape (n_physics_points,)
             Time collocation points
         """
-        # Generate fine-grained solution
-        t_fine, u_fine = self.solve(t_span, 500)
-
-        # Sample sparse data points
-        data_indices = np.linspace(0, len(t_fine) - 1, n_data_points, dtype=int)
-        t_data = t_fine[data_indices]
-        u_data = u_fine[data_indices, :]
+        # Solve directly at the data times, so they coincide with the physics nodes when the spacings agree
+        # (indexing a 500-point solution rounds the times off the nodes)
+        t_data, u_data = self.solve(t_span, n_data_points)
 
         # Physics collocation points (uniformly spaced)
         t_physics = np.linspace(t_span[0], t_span[1], n_physics_points)

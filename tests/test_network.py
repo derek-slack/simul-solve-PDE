@@ -1,0 +1,281 @@
+"""Tests for the general PDE collocation method. Run from the repository root:  python -m pytest tests -q"""
+
+import numpy as np
+import pytest
+import jax
+
+jax.config.update("jax_enable_x64", True)
+import jax.numpy as jnp  # noqa: E402
+
+from src.PhysicalNetwork import Mesh, Network, Ops, Solver  # noqa: E402
+from src.boundary import Dirichlet, Extrapolate, Neumann, Periodic  # noqa: E402
+from src import transforms as tr  # noqa: E402
+
+
+# --------------------------------------------------------------------------------------------- helpers
+def one_d_network(n_z, n_t=3, z_range=(0.0, 1.0), t_range=(0.0, 1.0), time_grid=None):
+    net = Network()
+    net.create_states(["U"], [["t", "z"]], [[list(t_range), list(z_range)]], [{"Num PLP": n_t, "Num DLP": 0}],
+                      [[{"Num PLP": n_t}, {"Num PLP": n_z}]])
+    if time_grid is None:
+        net.set_grid()
+    else:
+        Mesh({"spacing": "Custom"}).build_from_network(net, custom_spacing_physics={"t": time_grid})
+    return net
+
+
+def derivative_error(bc, f, df, d2f, order, n, where="all"):
+    net = one_d_network(n)
+    z = jnp.asarray(net.coords["z"])
+    U = jnp.tile(f(z), (3, 1))
+    ops = Ops(net, net.t_nodes, {}, {})
+    d = ops.d(U, "z" * order, like="U", bc={"z": bc(z)})[0]
+    err = jnp.abs(d - (df if order == 1 else d2f)(z))
+    if where == "interior":
+        err = err[1:-1]
+    elif where == "boundary":
+        err = err[jnp.array([0, -1])]
+    return float(jnp.max(err))
+
+
+f = lambda z: jnp.sin(z) + z ** 2
+df = lambda z: jnp.cos(z) + 2 * z
+d2f = lambda z: -jnp.sin(z) + 2.0
+
+
+def rate(bc, order, where="all", n=21):
+    return np.log2(derivative_error(bc, f, df, d2f, order, n, where)
+                   / derivative_error(bc, f, df, d2f, order, 2 * n - 1, where))
+
+
+@pytest.mark.parametrize("name,bc", [
+    ("extrapolate", lambda z: Extrapolate()),
+    ("neumann", lambda z: (Neumann(float(df(z[0]))), Neumann(float(df(z[-1]))))),
+    ("dirichlet", lambda z: (Dirichlet(float(f(z[0]))), Dirichlet(float(f(z[-1]))))),
+])
+def test_first_derivative_second_order_everywhere(name, bc):
+    assert rate(bc, 1) > 1.8, name
+
+
+@pytest.mark.parametrize("name,bc", [
+    ("extrapolate", lambda z: Extrapolate()),
+    ("neumann", lambda z: (Neumann(float(df(z[0]))), Neumann(float(df(z[-1]))))),
+    ("dirichlet", lambda z: (Dirichlet(float(f(z[0]))), Dirichlet(float(f(z[-1]))))),
+])
+def test_second_derivative_orders(name, bc):
+    """Second order in the interior. At the boundary node the ghost-node second derivative is first order
+    pointwise (Neumann: error h u'''/3), which still gives a second-order solution: see the forward heat test.
+    At a Dirichlet node it is never used, since the node's equation is replaced by u = g."""
+    assert rate(bc, 2, "interior") > 1.8, name
+    if name == "neumann":
+        assert rate(bc, 2, "boundary") > 0.9
+
+
+def test_periodic_derivatives():
+    g, dg, d2g = (lambda z: jnp.sin(2 * jnp.pi * z), lambda z: 2 * jnp.pi * jnp.cos(2 * jnp.pi * z),
+                  lambda z: -(2 * jnp.pi) ** 2 * jnp.sin(2 * jnp.pi * z))
+    for order in (1, 2):
+        e1 = derivative_error(lambda z: Periodic(), g, dg, d2g, order, 41)
+        e2 = derivative_error(lambda z: Periodic(), g, dg, d2g, order, 81)
+        assert np.log2(e1 / e2) > 1.9
+
+
+def test_transforms_round_trip():
+    for t, v in [(tr.Log(1e-9), 3e-9), (tr.Logit(), 0.3), (tr.Bounded(-2, 5), 1.0), (tr.Identity(10.0), 7.0)]:
+        assert abs(float(t.forward(t.inverse(v))) / v - 1) < 1e-12
+
+
+# ------------------------------------------------------------------------------------ original interface
+def test_oscillator_and_solver_options():
+    """The original example's setup, with the time range stated consistently."""
+    from tests.src_old_oscillator import oscillator_data
+    t_data, y_data, t_phys, guess = oscillator_data()
+    model = Network({"dt": 1 / 30})
+    model.create_states(["X", "V"], [["t"], ["t"]], [[[0, 1]], [[0, 1]]],
+                        [{"Num PLP": 31, "Num DLP": 11}, {"Num PLP": 31, "Num DLP": 0}], [{"Num PLP": 31}])
+    model.create_parameters(["mu", "k"])
+    model.set_grid()
+    model.set_physics_equation("X", lambda: 1 * model.states["V"])
+    model.set_physics_equation("V", lambda: -model.parameters["mu"] * model.states["V"]
+                               - model.parameters["k"] * model.states["X"])
+    model.discretize()
+    solver = Solver(model, "l-bfgs", {"maxiter": 25000})
+    assert solver.max_iter == 25000 and model.options["dt"] == 1 / 30
+    x0 = jnp.concatenate([jnp.array([3.5, 390.0]), guess.flatten()])
+    p = solver.fit(x0, {"X": y_data, "V": []})
+    assert abs(float(p[0]) / 4 - 1) < 0.02 and abs(float(p[1]) / 400 - 1) < 0.01, p[:2]
+
+
+# ------------------------------------------------------------------------- heat equation, sympy interface
+def heat_model(D_init_transform="log", n_z=21, n_t=41, t_end=0.5):
+    net = one_d_network(n_z, n_t, t_range=(0.0, t_end))
+    net.create_parameters(["D"], transforms={"D": D_init_transform})
+    net.set_physics_equation("U", lambda: net.parameters["D"] * net.states["U"].derivative["zz"])
+    net.set_boundary_condition("U", "z", (Dirichlet(0.0), Neumann(0.0)))
+    z = net.coords["z"]
+    net.set_initial_condition("U", jnp.sin(jnp.pi * z / 2))
+    net.discretize()
+    return net
+
+
+def heat_exact(D, t, z):
+    return np.exp(-D * np.pi ** 2 / 4 * t)[:, None] * np.sin(np.pi * np.asarray(z) / 2)[None, :]
+
+
+def test_forward_solver_heat_equation_second_order():
+    from src.forward import ForwardSolver
+    errs = []
+    for n_z in (21, 41):
+        net = heat_model(n_z=n_z)
+        X = ForwardSolver(net).solve({"D": 0.5})["U"]
+        errs.append(np.max(np.abs(np.asarray(X) - heat_exact(0.5, np.asarray(net.t_nodes), net.coords["z"]))))
+    assert errs[1] < 1e-4 and np.log2(errs[0] / errs[1]) > 1.8, errs
+
+
+def test_heat_inverse_from_surface_observation():
+    """Recover D from u(1, t) alone, observed between collocation nodes; Dirichlet + Neumann conditions."""
+    from src.forward import ForwardSolver
+    D_true = 0.5
+    net = heat_model()
+    t_obs = np.linspace(0.013, 0.49, 37)  # deliberately off the time nodes
+    y_obs = heat_exact(D_true, t_obs, [1.0])[:, 0]
+    net.add_observation("surface", lambda t, X, th, u, ops: X["U"][:, -1], t_obs, y_obs)
+    x0 = ForwardSolver(net).initial_guess({"D": 0.3})
+    p = Solver(net, "l-bfgs", {"maxiter": 5000, "atol": 1e-12}).fit(x0)
+    X, th = net._flat_to_vec(p)
+    assert abs(float(th["D"]) / D_true - 1) < 0.01, float(th["D"])  # spatial grid error ~h^2 remains
+
+
+# ----------------------------------------- nonlinear diffusion: callable equation, flux condition, inputs, constants
+def nonlinear_model(time_grid):
+    """u_t = D d^2 phi(u)/dz^2, phi(u) = u + u^3; u(0) = u_b; D dphi/dz(1) = -q(t) (a time-varying flux input)."""
+    n_t = len(time_grid)
+    net = one_d_network(21, n_t, t_range=(float(time_grid[0]), float(time_grid[-1])), time_grid=time_grid)
+    net.create_parameters(["D"], transforms={"D": tr.Log(1.0)})
+    net.set_constants({"u_b": 0.5})
+    ts = np.linspace(0.0, 1.0, 401)
+    net.set_inputs({"q": (ts, 0.8 * np.exp(-((ts - 0.15) / 0.05) ** 2))})
+    phi = lambda u: u + u ** 3
+    flux_bc = (Dirichlet(lambda t, th, u: phi(th["u_b"])), Neumann(lambda t, th, u: -u["q"] / th["D"]))
+
+    def rhs(t, X, th, u, ops):
+        return th["D"] * ops.d(phi(X["U"]), "zz", like="U", bc={"z": flux_bc})
+
+    net.set_physics_equation("U", rhs)
+    net.set_boundary_condition("U", "z", (Dirichlet(lambda t, th, u: th["u_b"]), Extrapolate()))
+    net.set_initial_condition("U", lambda th, u: jnp.full(21, th["u_b"]))
+    net.discretize()
+    return net
+
+
+def test_nonlinear_flux_problem_recovers_D():
+    from src.forward import ForwardSolver
+    D_true = 0.8
+    fine = np.linspace(0.0, 0.6, 601)
+    truth = nonlinear_model(fine)
+    U = ForwardSolver(truth).solve({"D": D_true})["U"]
+    t_obs = fine[5::12]
+    y_obs = np.log(np.asarray(U)[5::12, -1])  # a nonlinear function of the surface value
+
+    # Non-uniform: dt 0.005 then 0.01. A coarser grid (dt 0.0067 then 0.02) also reaches D = 0.8001, but L-BFGS
+    # needs ~40k iterations there, so the test keeps the faster grid.
+    grid = np.concatenate([np.linspace(0.0, 0.3, 61), np.linspace(0.3, 0.6, 32)[1:]])
+    net = nonlinear_model(grid)
+    net.add_observation("log surface", lambda t, X, th, u, ops: jnp.log(X["U"][:, -1]), t_obs, y_obs)
+    x0 = ForwardSolver(net).initial_guess({"D": 0.5})
+    p = Solver(net, "l-bfgs", {"maxiter": 8000, "atol": 1e-12}).fit(x0)
+    X, th = net._flat_to_vec(p)
+    assert abs(float(th["D"]) / D_true - 1) < 5e-3, float(th["D"])
+    # Dirichlet and initial conditions are penalties (weights bc_weight, ic_weight), so they hold to the level of
+    # the rest of the loss rather than exactly.
+    terms = {k: float(v) for k, v in net.loss_terms(p).items()}
+    assert terms["boundary"] < 1e-2 * terms["physics"] + 1e-10 and terms["initial"] < 1e-10, terms
+
+
+# ------------------------------------------------------------------------------------------------- mesh and data
+def two_d_with_data(t_data, x_data):
+    net = Network()
+    net.create_states(["U"], [["t", "x"]],
+                      [[{"Physics Min Max": [0, 1], "Data Min Max": [t_data[0], t_data[-1]]},
+                        {"Physics Min Max": [0, 2], "Data Min Max": [x_data[0], x_data[-1]]}]],
+                      [{"Num PLP": 11, "Num DLP": len(t_data)}],
+                      [[{"Num PLP": 11, "Num DLP": len(t_data)}, {"Num PLP": 9, "Num DLP": len(x_data)}]])
+    Mesh({"spacing": "Custom"}).build_from_network(net, custom_spacing_data={"U": {"t": t_data, "x": x_data}})
+    return net
+
+
+def test_mesh_interpolation_exact_for_bilinear_fields_including_end_points():
+    t_data = np.array([0.0, 0.037, 0.5, 0.93, 1.0])
+    x_data = np.array([0.0, 0.31, 1.77, 2.0])
+    net = two_d_with_data(t_data, x_data)
+    T, Xg = np.meshgrid(np.asarray(net.t_nodes), net.coords["x"], indexing="ij")
+    field = lambda t, x: 3 + 2 * t - x + 0.5 * t * x  # bilinear: linear interpolation is exact
+    got = net.mesh.interpolate("U", jnp.asarray(field(T, Xg)))
+    Td, Xd = np.meshgrid(t_data, x_data, indexing="ij")
+    assert np.max(np.abs(np.asarray(got) - field(Td, Xd))) < 1e-12
+    P = net.mesh.P["U"]["t"]
+    assert P.shape == (11, 5) and np.allclose(P.sum(axis=0), 1.0)
+
+
+def test_mesh_rejects_data_outside_physics_range():
+    with pytest.raises(ValueError, match="outside the physics range"):
+        two_d_with_data(np.array([0.0, 1.2]), np.array([0.0, 2.0]))
+
+
+def test_mesh_spacing_is_consistent_with_node_positions():
+    net = two_d_with_data(np.array([0.0, 1.0]), np.array([0.0, 2.0]))
+    g = net.mesh.grid["x"]
+    assert np.isclose(g["spacing"], np.diff(g["coords"])[0]) and np.isclose(g["spacing"], 0.25)
+
+
+def test_dt_option_disagreeing_with_mesh_warns():
+    net = Network({"dt": 1 / 100})
+    net.create_states(["X"], [["t"]], [[[0, 1]]], [{"Num PLP": 100, "Num DLP": 0}], [[{"Num PLP": 100}]])
+    with pytest.warns(UserWarning, match="disagrees with the mesh time spacing"):
+        net.set_grid()
+
+
+def test_oscillator_with_data_on_its_own_grid():
+    """The mesh-wip oscillator setup: 100 physics nodes on [0, 1], 35 data points that are not on the nodes."""
+    from tests.src_old_oscillator import oscillator_exact
+    t_data = np.linspace(0, 1, 35)
+    model = Network()
+    dom = {"Physics Min Max": [0, 1], "Data Min Max": [0, 1]}
+    model.create_states(["X", "V"], [["t"], ["t"]], [[dom], [dom]],
+                        [{"Num PLP": 100, "Num DLP": 35}, {"Num PLP": 100, "Num DLP": 0}],
+                        [[{"Num PLP": 100, "Num DLP": 35}], [{"Num PLP": 100, "Num DLP": 0}]])
+    model.create_parameters(["mu", "k"])
+    Mesh({"spacing": "Regular"}).build_from_network(model)
+    model.set_physics_equation("X", lambda: 1 * model.states["V"])
+    model.set_physics_equation("V", lambda: -model.parameters["mu"] * model.states["V"]
+                               - model.parameters["k"] * model.states["X"])
+    model.discretize()
+    t = np.asarray(model.t_nodes)
+    x_guess = oscillator_exact(t, 3.5, 390.0)
+    v_guess = np.gradient(x_guess, t)
+    x0 = model._vec_to_flat({"X": x_guess, "V": v_guess}, {"mu": 3.5, "k": 390.0})
+    p = Solver(model, "l-bfgs", {"maxiter": 20000, "atol": 1e-10}).fit(x0, {"X": oscillator_exact(t_data)})
+    _, th = model._flat_to_vec(p)
+    assert abs(float(th["mu"]) / 4 - 1) < 0.01 and abs(float(th["k"]) / 400 - 1) < 0.005, th
+
+
+def test_heat_inverse_from_sparse_sensors_in_space_and_time():
+    """Data at 6 sensor positions and 15 times, none on the physics grid; recover D."""
+    D_true = 0.5
+    z_s, t_s = np.array([0.08, 0.27, 0.43, 0.61, 0.82, 0.97]), np.linspace(0.02, 0.48, 15)
+    net = Network()
+    net.create_states(["U"], [["t", "z"]],
+                      [[{"Physics Min Max": [0, 0.5], "Data Min Max": [0.02, 0.48]},
+                        {"Physics Min Max": [0, 1], "Data Min Max": [0.08, 0.97]}]],
+                      [{"Num PLP": 41, "Num DLP": 15}], [[{"Num PLP": 41, "Num DLP": 15}, {"Num PLP": 21, "Num DLP": 6}]])
+    net.create_parameters(["D"], transforms={"D": "log"})
+    Mesh({"spacing": "Custom"}).build_from_network(net, custom_spacing_data={"U": {"t": t_s, "z": z_s}})
+    net.set_physics_equation("U", lambda: net.parameters["D"] * net.states["U"].derivative["zz"])
+    net.set_boundary_condition("U", "z", (Dirichlet(0.0), Neumann(0.0)))
+    net.set_initial_condition("U", jnp.sin(jnp.pi * net.coords["z"] / 2))
+    net.discretize()
+    from src.forward import ForwardSolver
+    x0 = ForwardSolver(net).initial_guess({"D": 0.3})
+    p = Solver(net, "l-bfgs", {"maxiter": 5000, "atol": 1e-12}).fit(x0, {"U": heat_exact(D_true, t_s, z_s)})
+    _, th = net._flat_to_vec(p)
+    assert abs(float(th["D"]) / D_true - 1) < 0.01, float(th["D"])
