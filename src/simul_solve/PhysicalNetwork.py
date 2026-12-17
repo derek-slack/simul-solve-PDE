@@ -25,12 +25,8 @@ import numpy as np
 import sympy as sp
 from sympy.utilities.lambdify import lambdify
 
-try:  # imported as src.PhysicalNetwork
-    from . import transforms as _tr
-    from .boundary import Extrapolate, as_pair, central_difference
-except ImportError:  # imported as a top-level module with src on the path
-    import transforms as _tr
-    from boundary import Extrapolate, as_pair, central_difference
+from . import transforms as _tr
+from .boundary import Extrapolate, as_pair, central_difference
 
 
 # --------------------------------------------------------------------------------------------------------- inputs

@@ -3,7 +3,6 @@ import timeit
 import jax
 import matplotlib
 
-from PhysicalNetwork import Mesh
 
 matplotlib.use('TkAgg')
 import matplotlib.pyplot as plt
@@ -13,7 +12,7 @@ jax.config.update("jax_enable_x64", True)
 
 import jax.numpy as jnp
 from burgers_data_generation import BurgersEquation
-from src.PhysicalNetwork import Network, Solver
+from simul_solve import Network, Mesh, Solver
 import numpy as np
 
 nu_true = 0.01
@@ -79,7 +78,7 @@ mesh.build_from_network(model)
 model.mesh = mesh
 
 # The data generator uses periodic boundaries; the physics must use the same ones
-from src.boundary import Periodic
+from simul_solve.boundary import Periodic
 model.set_boundary_condition('U', 'x', Periodic())
 # model.mesh._create_interpolator_scipy(u_data)
 model._create_derivative_operators()

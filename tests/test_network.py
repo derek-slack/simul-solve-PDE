@@ -7,9 +7,9 @@ import jax
 jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp  # noqa: E402
 
-from src.PhysicalNetwork import Mesh, Network, Ops, Solver  # noqa: E402
-from src.boundary import Dirichlet, Extrapolate, Neumann, Periodic  # noqa: E402
-from src import transforms as tr  # noqa: E402
+from simul_solve.PhysicalNetwork import Mesh, Network, Ops, Solver  # noqa: E402
+from simul_solve.boundary import Dirichlet, Extrapolate, Neumann, Periodic  # noqa: E402
+from simul_solve import transforms as tr  # noqa: E402
 
 
 # --------------------------------------------------------------------------------------------- helpers
@@ -123,7 +123,7 @@ def heat_exact(D, t, z):
 
 
 def test_forward_solver_heat_equation_second_order():
-    from src.forward import ForwardSolver
+    from simul_solve.forward import ForwardSolver
     errs = []
     for n_z in (21, 41):
         net = heat_model(n_z=n_z)
@@ -134,7 +134,7 @@ def test_forward_solver_heat_equation_second_order():
 
 def test_heat_inverse_from_surface_observation():
     """Recover D from u(1, t) alone, observed between collocation nodes; Dirichlet + Neumann conditions."""
-    from src.forward import ForwardSolver
+    from simul_solve.forward import ForwardSolver
     D_true = 0.5
     net = heat_model()
     t_obs = np.linspace(0.013, 0.49, 37)  # deliberately off the time nodes
@@ -169,7 +169,7 @@ def nonlinear_model(time_grid):
 
 
 def test_nonlinear_flux_problem_recovers_D():
-    from src.forward import ForwardSolver
+    from simul_solve.forward import ForwardSolver
     D_true = 0.8
     fine = np.linspace(0.0, 0.6, 601)
     truth = nonlinear_model(fine)
@@ -274,11 +274,29 @@ def test_heat_inverse_from_sparse_sensors_in_space_and_time():
     net.set_boundary_condition("U", "z", (Dirichlet(0.0), Neumann(0.0)))
     net.set_initial_condition("U", jnp.sin(jnp.pi * net.coords["z"] / 2))
     net.discretize()
-    from src.forward import ForwardSolver
+    from simul_solve.forward import ForwardSolver
     x0 = ForwardSolver(net).initial_guess({"D": 0.3})
     p = Solver(net, "l-bfgs", {"maxiter": 5000, "atol": 1e-12}).fit(x0, {"U": heat_exact(D_true, t_s, z_s)})
     _, th = net._flat_to_vec(p)
     assert abs(float(th["D"]) / D_true - 1) < 0.01, float(th["D"])
+
+
+def test_equation_with_default_arguments_counts_as_sympy():
+    """lambda expr=expr: expr (the usual way to bind a loop variable) is a no-argument sympy equation."""
+    net = one_d_network(11)
+    expr = 2 * net.states["U"].sym
+    net.set_physics_equation("U", lambda expr=expr: expr)
+    out = net.states["U"].physics_equation(net.t_nodes, {"U": jnp.ones((3, 11))}, {}, {}, Ops(net, net.t_nodes, {}, {}))
+    assert np.allclose(np.asarray(out), 2.0)
+
+
+def test_equation_with_default_arguments_counts_as_sympy():
+    """lambda expr=expr: expr (the usual way to bind a loop variable) is a no-argument sympy equation."""
+    net = one_d_network(11)
+    expr = 2 * net.states["U"].sym
+    net.set_physics_equation("U", lambda expr=expr: expr)
+    out = net.states["U"].physics_equation(net.t_nodes, {"U": jnp.ones((3, 11))}, {}, {}, Ops(net, net.t_nodes, {}, {}))
+    assert np.allclose(np.asarray(out), 2.0)
 
 
 def test_equation_with_default_arguments_counts_as_sympy():
