@@ -25,7 +25,8 @@ import scipy.sparse.linalg as spla
 
 
 def _spd_solve(M, b):
-    """Solve M y = b for a sparse symmetric positive definite M."""
+    """Solve M y = b for a sparse symmetric positive definite M (in float64 whatever JAX's precision)."""
+    M, b = M.astype(np.float64), np.asarray(b, dtype=np.float64)
     try:
         import pypardiso
     except ImportError:
@@ -162,6 +163,7 @@ def levenberg_marquardt(network, x0, data=None, max_iter=100, tol=1e-10, report=
 
 def _spd_solve_many(M, B):
     """Solve M Y = B for several right-hand sides (columns of B), factoring M once."""
+    M, B = M.astype(np.float64), np.asarray(B, dtype=np.float64)
     try:
         import pypardiso
     except ImportError:
