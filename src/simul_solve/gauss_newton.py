@@ -15,6 +15,7 @@ This uses the structure L-BFGS ignores: on a collocation problem the curvature i
 discretized PDE, and L-BFGS needs thousands of iterations where Gauss-Newton needs tens.
 """
 
+import os
 import time
 
 import jax
@@ -22,6 +23,11 @@ import jax.numpy as jnp
 import numpy as np
 import scipy.sparse as sps
 import scipy.sparse.linalg as spla
+
+# PARDISO (Intel MKL) runs single-threaded unless MKL_NUM_THREADS is set: with its default thread pool, idle MKL
+# threads keep spinning after each solve and slow everything else on the CPU (measured: 23.9 s with the default, 15.9 s
+# single-threaded, same results). Takes effect if set before MKL loads, which happens on the first solve.
+os.environ.setdefault("MKL_NUM_THREADS", "1")
 
 
 def _spd_solve(M, b):
