@@ -551,11 +551,12 @@ class Network:
         }
 
     # ----------------------------------------------------------------------- residual form (for Gauss-Newton)
-    def residuals(self, x, data=None, blocks=False, roughness=None):
+    def residuals(self, x, data=None, blocks=False, roughness=None, p_weight=None):
         """The loss as one residual vector r, with obj_func(x) == sum(r**2). Every entry depends only on the parameters
         and on the states at two adjacent time rows, kk and kk + 1 (see residual_intervals); the Gauss-Newton solver
         uses this to color the Jacobian. Assumes an observation's value at a time depends only on the states then.
-        roughness: {state: sigma} overriding set_initial_roughness, as an argument (see gauss_newton.Session)."""
+        roughness: {state: sigma} overriding set_initial_roughness, and p_weight overriding self.p_weight, as
+        arguments (see gauss_newton.Session)."""
         X, theta = self._flat_to_vec(x)
         theta = self._theta_full(theta)
         t, nt = self.t_nodes, self.t_nodes.shape[0]
@@ -581,7 +582,7 @@ class Network:
             if s in self.defect_shift:
                 d = d + self.defect_shift[s]
             labels.append("physics")
-            parts.append(jnp.sqrt(self.p_weight) * d.ravel())
+            parts.append(jnp.sqrt(self.p_weight if p_weight is None else p_weight) * d.ravel())
         # boundary
         inputs = self.inputs.at(t)
         for s, st in self.states.items():

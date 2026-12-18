@@ -602,3 +602,26 @@ def test_session_reuses_compiled_functions():
         sizes.append(ses.jac._f._cache_size() if hasattr(ses.jac._f, "_cache_size") else 1)
     assert sizes[0] == sizes[-1], sizes  # new prior strengths: no new compilation
     ses.close()
+
+
+def test_physics_weight_evidence_is_flat_when_defects_are_absorbed():
+    """When the states can absorb every collocation defect, the evidence is flat in p_weight above the noise level
+    (checked here by a direct scan) and tune(physics=True) keeps p_weight, with a warning."""
+    from simul_solve.gauss_newton import Session
+    net, x0 = evidence_problem()
+    ses = Session(net)
+    x, _ = ses.fit(x0)
+    vals = []
+    for p in (1e6, 1e8, 1e10):
+        x, _ = ses.fit(x, p_weight=p)
+        f = lambda y: net.residuals(y, p_weight=jnp.asarray(p))
+        r, J = np.asarray(f(x)), np.asarray(jax.jacfwd(f)(x))
+        n_phys = dict(net.residuals(x, blocks=True)[1])["physics"]  # physics rows come first
+        n_c = int(np.sum(np.any(J[:n_phys] != 0, axis=1)))  # Dirichlet-masked defects are identically zero
+        vals.append(-0.5 * r @ r - 0.5 * np.linalg.slogdet(J.T @ J)[1] + 0.5 * n_c * np.log(p))
+    assert max(vals) - min(vals) < 0.05, vals
+    ses.fit(x, p_weight=1e6)
+    with pytest.warns(UserWarning, match="undetermined"):
+        _, hist = ses.tune(x, roughness=False, physics=True, iterations=2, exact=True, verbose=False)
+    assert hist[-1]["physics"]["p_weight_new"] == 1e6
+    ses.close()

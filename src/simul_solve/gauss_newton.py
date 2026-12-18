@@ -91,8 +91,9 @@ class SPDSolver:
 
 class SparseJacobian:
     def __init__(self, network, data=None, batch=64, space_coloring=True):
-        """The residual and JVP functions are compiled with the roughness prior strengths as an argument
-        (self.hyper, {state: sigma}; None: the network's stored values), so changing them reuses the compiled code."""
+        """The residual and JVP functions are compiled with the hyperparameters as an argument (self.hyper:
+        {'roughness': {state: sigma}, 'p_weight': value}; None: the network's stored values), so changing them reuses
+        the compiled code."""
         self.net, self.data, self.batch = network, data, batch
         self.hyper = None
         self.kk = network.residual_intervals(data)
@@ -113,7 +114,8 @@ class SparseJacobian:
             off += st.n_points
         self.n = off
         self.rows_for = {a: np.where(self.kk % 2 == a, self.kk, self.kk + 1) for a in (0, 1)}
-        fh = lambda x, h: network.residuals(x, data, roughness=h)
+        fh = lambda x, h: network.residuals(x, data, roughness=None if h is None else h["roughness"],
+                                           p_weight=None if h is None else h["p_weight"])
         self.timing = {k: 0.0 for k in ("jac: tangents (host)", "jac: JVPs (device)", "jac: unpack (host)",
                                          "jac: sparse build (host)")}
         self._f = jax.jit(fh)
@@ -129,7 +131,8 @@ class SparseJacobian:
     def _hyper(self):
         if self.hyper is None:
             return None
-        return {k: jnp.asarray(v, dtype=float) for k, v in self.hyper.items()}
+        return {"roughness": {k: jnp.asarray(v, dtype=float) for k, v in self.hyper["roughness"].items()},
+                "p_weight": jnp.asarray(self.hyper["p_weight"], dtype=float)}
 
     def _group_tangents(self, groups):
         V = np.zeros((len(groups), self.n))
@@ -359,14 +362,23 @@ class Session:
         self.jac = SparseJacobian(network, data, batch)
         self.lin = SPDSolver()
         self.mu = 1e-3
-        self.hyper = {s: float(v) for s, v in network.roughness.items()}
-        self.jac.hyper = dict(self.hyper)
+        self.hyper = {"roughness": {s: float(v) for s, v in network.roughness.items()},
+                      "p_weight": float(network.p_weight)}
+        self.jac.hyper = self._copy()
         self._rank = {}
 
-    def fit(self, x0, roughness=None, max_iter=50, tol=1e-10, report=None, profile=False):
+    def _copy(self):
+        return {"roughness": dict(self.hyper["roughness"]), "p_weight": self.hyper["p_weight"]}
+
+    def fit(self, x0, roughness=None, p_weight=None, max_iter=50, tol=1e-10, report=None, profile=False):
         if roughness:
-            self.hyper.update({s: float(v) for s, v in roughness.items()})
-            self.jac.hyper = dict(self.hyper)
+            self.hyper["roughness"].update({s: float(v) for s, v in roughness.items()})
+        if p_weight is not None:
+            self.hyper["p_weight"] = float(p_weight)
+        self.jac.hyper = self._copy()
+        self.net.p_weight = self.hyper["p_weight"]  # keep the network consistent with the session
+        for s_, v in self.hyper["roughness"].items():
+            self.net.roughness[s_] = v
         x, h = levenberg_marquardt(self.net, x0, self.data, max_iter=max_iter, tol=tol, report=report,
                                    profile=profile, jac=self.jac, lin=self.lin, mu0=self.mu)
         self.mu = float(np.clip(h[-1]["mu"], 1e-10, 1e3))
@@ -376,38 +388,51 @@ class Session:
         self.lin.close()
 
     # ------------------------------------------------------------------ pieces of the evidence
-    def prior_rows(self, x):
-        """{state: index array} of the roughness-prior residuals, and the residual vector at x."""
-        r, blocks = self.net.residuals(jnp.asarray(x), self.data, blocks=True,
-                                       roughness={k: jnp.asarray(v) for k, v in self.hyper.items()})
-        rows, off, k = {}, 0, 0
-        states = list(self.net.roughness)
+    def row_groups(self, x):
+        """{group: row indices} for the roughness prior of each state ('prior:<state>') and for all physics
+        defects ('physics'), and the residual vector at x."""
+        h = self.jac._hyper()
+        r, blocks = self.net.residuals(jnp.asarray(x), self.data, blocks=True, roughness=h["roughness"],
+                                       p_weight=h["p_weight"])
+        prior_blocks, physics, off = [], [], 0
         for lab, n in blocks:
             if lab == "prior":
-                rows[k] = np.arange(off, off + n)
-                k += 1
+                prior_blocks.append(np.arange(off, off + n))
+            elif lab == "physics":
+                physics.append(np.arange(off, off + n))
             off += n
-        per_state, k = {}, 0
-        for s in states:
+        groups, k = {}, 0
+        for s in self.net.roughness:
             n_dims = len(self.net.states[s].axes_map) - 1
-            per_state[s] = np.concatenate([rows[k + d] for d in range(n_dims)])
+            groups[f"prior:{s}"] = np.concatenate(prior_blocks[k:k + n_dims])
             k += n_dims
-        return per_state, np.asarray(r)
+        if physics:
+            groups["physics"] = np.concatenate(physics)
+        return groups, np.asarray(r)
 
-    def hat_trace(self, x, rows, probes=30, seed=0, exact=False):
-        """tr(J_R (J^T J)^-1 J_R^T) for the residual rows R: how much those residuals are absorbed by the fit.
-        Hutchinson estimate with `probes` random sign vectors, or exact (dense solve; small problems only)."""
+    def hat_traces(self, x, groups, probes=30, seed=0, exact=False):
+        """{group: tr(J_R (J^T J)^-1 J_R^T)} for each set of residual rows R (how much of those residuals the fit
+        absorbs), from one factorization: Hutchinson estimates with `probes` random sign vectors per group, or exact
+        (dense; small problems only). Also returns J."""
         J = self.jac(np.asarray(x))
         A = (J.T @ J).tocsr()
-        JR = J[rows]
-        if exact:
-            B = JR.T.toarray()
-            Y = self.lin.solve(A, B)
-            return float(np.sum(B * Y))
-        Z = np.random.default_rng(seed).choice([-1.0, 1.0], size=(len(rows), probes))
-        B = np.asarray(JR.T @ Z)
+        rng = np.random.default_rng(seed)
+        cols, B_parts = {}, []
+        for name, rows in groups.items():
+            JR = J[rows]
+            B = JR.T.toarray() if exact else np.asarray(JR.T @ rng.choice([-1.0, 1.0], size=(len(rows), probes)))
+            cols[name] = (sum(b.shape[1] for b in B_parts), B.shape[1])
+            B_parts.append(B)
+        B = np.hstack(B_parts)
         Y = self.lin.solve(A, B)
-        return float(np.mean(np.sum(B * Y, axis=0)))
+        out = {}
+        for name, (c0, nc) in cols.items():
+            v = np.sum(B[:, c0:c0 + nc] * Y[:, c0:c0 + nc], axis=0)
+            out[name] = float(np.sum(v) if exact else np.mean(v))
+        return out, J
+
+    def hat_trace(self, x, rows, probes=30, seed=0, exact=False):
+        return self.hat_traces(x, {"r": rows}, probes, seed, exact)[0]["r"]
 
     def prior_rank(self, x, state):
         """Rank of the roughness operator of a state (its null space: what the prior leaves free, e.g. straight
@@ -430,44 +455,81 @@ class Session:
             self._rank[state] = int(np.linalg.matrix_rank(M))
         return self._rank[state]
 
-    # ------------------------------------------------------------------ evidence-based prior strength
-    def tune_roughness(self, x, iterations=10, probes=30, tol=0.02, refit_iter=30, report=None, verbose=True,
-                       exact=False, max_factor=4.0):
-        """Choose each roughness prior strength by maximizing the Laplace evidence (type-II maximum likelihood),
-        warm-starting each refit from the last.
+    # ------------------------------------------------------------------ evidence-based hyperparameters
+    def tune(self, x, roughness=True, physics=False, iterations=10, probes=30, tol=0.02, refit_iter=30,
+             report=None, verbose=True, exact=False, max_factor=4.0):
+        """Choose hyperparameters by maximizing the Laplace evidence (type-II maximum likelihood), with warm-started
+        refits on this mesh. Each is the precision of a Gaussian term, and the evidence is stationary when
+        precision = (n - gamma) / energy (MacKay's fixed point):
 
-        With the prior's residuals rho / sigma (rho: the curvature, integrated as in the loss), the evidence is
-        stationary in alpha = 1 / sigma^2 when  sigma^2 = |rho|^2 / (rank - gamma),  where rank is the rank of the
-        prior operator and gamma = tr(J_R (J^T J)^-1 J_R^T) counts the prior directions the data and physics
-        already determine (MacKay's fixed point). Each iteration updates sigma from the current fit and refits.
-        No log-determinants are needed, only a trace (Hutchinson, or exact for small problems). Each step changes
-        sigma by at most max_factor. Start from a converged fit: from a poor one (e.g. physics parameters far off)
-        the update can run away.
-        Returns (x, history of dicts: sigma per state, gamma, rank, iterations and time of each refit)."""
+        roughness  the initial-state prior, residuals rho / sigma:  sigma^2 = |rho|^2 / (rank - gamma_R), rank of the
+                   curvature operator, gamma_R = tr(J_R (J^T J)^-1 J_R^T) the prior directions the data and physics
+                   do not determine
+        physics    p_weight, the precision of the collocation defects c (the model-error level the grid allows):
+                   p_weight = (n_c - gamma_c) / |c|^2, n_c the number of defects (Dirichlet-masked ones excluded).
+                   Often undetermined: when the states can absorb every defect (gamma_c ~ n_c) the update is 0 / 0,
+                   and the evidence is flat in p_weight once the physics holds well within the noise (exact physics
+                   is then as good as any finite weight). In that case p_weight is left unchanged, with a warning.
+
+        Both are updated together from one factorization per step, then the fit is redone. Only traces are needed
+        (Hutchinson, or exact for small problems), no log-determinants. Each step changes a hyperparameter by at most
+        max_factor. Start from a converged fit: from a poor one (e.g. physics parameters far off) the updates can run
+        away. Returns (x, history: per step the old and new values, the gammas, and the refit)."""
         hist = []
         t0 = time.time()
         for it in range(iterations):
-            rows, r = self.prior_rows(x)
-            new, info = {}, {}
-            for s, idx in rows.items():
-                sigma = self.hyper[s]
-                rho2 = float(np.sum((r[idx] * sigma) ** 2))
-                gamma = self.hat_trace(x, idx, probes=probes, seed=it, exact=exact)
-                rank = self.prior_rank(x, s)
-                free = max(rank - gamma, 1e-3 * rank)
-                new[s] = float(np.clip(np.sqrt(rho2 / free), sigma / max_factor, sigma * max_factor))
-                info[s] = dict(sigma=sigma, sigma_new=new[s], gamma=gamma, rank=rank, curvature2=rho2)
-            change = max(abs(np.log(new[s] / self.hyper[s])) for s in new)
-            x, h = self.fit(x, roughness=new, max_iter=refit_iter, report=report)
+            groups, r = self.row_groups(x)
+            if not physics:
+                groups.pop("physics", None)
+            if not roughness:
+                groups = {k: v for k, v in groups.items() if not k.startswith("prior:")}
+            gam, J = self.hat_traces(x, groups, probes=probes, seed=it, exact=exact)
+            info, new_r, new_p = {}, {}, None
+            for name, idx in groups.items():
+                if name.startswith("prior:"):
+                    s = name[6:]
+                    sigma = self.hyper["roughness"][s]
+                    rho2 = float(np.sum((r[idx] * sigma) ** 2))
+                    rank = self.prior_rank(x, s)
+                    free = max(rank - gam[name], 1e-3 * rank)
+                    new_r[s] = float(np.clip(np.sqrt(rho2 / free), sigma / max_factor, sigma * max_factor))
+                    info[s] = dict(sigma=sigma, sigma_new=new_r[s], gamma=gam[name], rank=rank, curvature2=rho2)
+                else:
+                    pw = self.hyper["p_weight"]
+                    c2 = float(np.sum(r[idx] ** 2)) / pw
+                    n_c = int(np.count_nonzero(J[idx].getnnz(axis=1)))
+                    if gam[name] > 0.99 * n_c:
+                        import warnings
+                        warnings.warn(f"physics weight undetermined by the evidence (gamma {gam[name]:.1f} of "
+                                      f"{n_c}: the fit absorbs every defect); keeping p_weight {pw:g}")
+                        new_p = pw
+                    else:
+                        free = n_c - gam[name]
+                        new_p = float(np.clip(free / max(c2, 1e-300), pw / max_factor, pw * max_factor))
+                    info["physics"] = dict(p_weight=pw, p_weight_new=new_p, gamma=gam[name], n=n_c, defects2=c2)
+            olds = [self.hyper["roughness"][s] for s in new_r] + ([self.hyper["p_weight"]] if new_p else [])
+            news = list(new_r.values()) + ([new_p] if new_p else [])
+            change = max([abs(np.log(n / o)) for n, o in zip(news, olds)] or [0.0])
+            x, h = self.fit(x, roughness=new_r or None, p_weight=new_p, max_iter=refit_iter, report=report)
             rec = {k: v for k, v in h[-1].items() if k not in ("timing", "iter", "time")}
             rec.update(iter=it + 1, time=time.time() - t0, refit_iterations=h[-1]["iter"], change=change,
-                       states=info)
+                       states={k: v for k, v in info.items() if k != "physics"}, physics=info.get("physics"))
             hist.append(rec)
             if verbose:
-                for s, d in info.items():
-                    print(f"    evidence step {it + 1}: {s} sigma {d['sigma']:.4g} -> {d['sigma_new']:.4g} "
-                          f"(gamma {d['gamma']:.1f} of rank {d['rank']}), refit {h[-1]['iter']} it, "
-                          f"{rec['time']:.1f} s", flush=True)
+                parts = []
+                for k, d in info.items():
+                    if k == "physics":
+                        parts.append(f"p_weight {d['p_weight']:.3g} -> {d['p_weight_new']:.3g} "
+                                     f"(gamma {d['gamma']:.0f} of {d['n']})")
+                    else:
+                        parts.append(f"{k} sigma {d['sigma']:.4g} -> {d['sigma_new']:.4g} "
+                                     f"(gamma {d['gamma']:.1f} of rank {d['rank']})")
+                print(f"    evidence step {it + 1}: " + "; ".join(parts)
+                      + f"; refit {h[-1]['iter']} it, {rec['time']:.1f} s", flush=True)
             if change < tol:
                 break
         return x, hist
+
+    def tune_roughness(self, x, **kw):
+        """tune() for the roughness priors only."""
+        return self.tune(x, roughness=True, physics=False, **kw)

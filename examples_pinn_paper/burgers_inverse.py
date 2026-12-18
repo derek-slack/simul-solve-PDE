@@ -48,7 +48,7 @@ def load_data(noise, seed, n_u=2000):
     idx = rng.choice(U.size, n_u, replace=False)
     tq, xq, uq = T.ravel()[idx], X.ravel()[idx], U.ravel()[idx]
     uq = uq + noise * np.std(uq) * rng.standard_normal(uq.shape)
-    return dict(x=x, t=t, U=U, tq=tq, xq=xq, uq=uq)
+    return dict(x=x, t=t, U=U, tq=tq, xq=xq, uq=uq, noise=noise, seed=seed)
 
 
 def errors(l1, l2):
@@ -206,6 +206,7 @@ def run_colloc(D, noise, factors=(4,), weights=(1e6,), max_iter=50, rough_sigma=
               f"field error {field_error(x):.3e}", flush=True)
     np.save(os.path.join(HERE, "results", f"burgers_colloc_U_noise{noise:g}.npy"), prev[1])
     U_grid = np.stack([CubicSpline(prev[0], row)(D["x"]) for row in prev[1]])
+    np.save(os.path.join(HERE, "results", f"field_colloc_noise{noise:g}_seed{D['seed']}.npy"), U_grid)
     u_err = np.linalg.norm(U_grid - D["U"]) / np.linalg.norm(D["U"])
     return hist, float(u_err), {k: float(v) for k, v in net.loss_terms(jnp.asarray(x)).items()}
 
@@ -243,6 +244,8 @@ def run_pinn(D, seed, max_iter=50000, chunk=1000, time_limit=None):
     T, X = np.meshgrid(D["t"], D["x"], indexing="ij")
     u_pred = np.asarray(jax.vmap(u_fn, (None, 0, 0))(th["net"], jnp.asarray(T.ravel()), jnp.asarray(X.ravel())))
     u_err = np.linalg.norm(u_pred.reshape(T.shape) - D["U"]) / np.linalg.norm(D["U"])
+    os.makedirs(os.path.join(HERE, "results"), exist_ok=True)
+    np.save(os.path.join(HERE, "results", f"field_pinn_noise{D['noise']:g}_seed{D['seed']}.npy"), u_pred.reshape(T.shape))
     print(f"  PINN: {hist[-1]['iter']} it, {hist[-1]['time']:.1f} s, lambda1 {hist[-1]['lambda1']:.6f} "
           f"({hist[-1]['e1']:.3f}%), lambda2 {hist[-1]['lambda2']:.7f} ({hist[-1]['e2']:.3f}%)", flush=True)
     return hist, float(u_err), {}
