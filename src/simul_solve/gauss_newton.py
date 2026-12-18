@@ -62,6 +62,8 @@ class SparseJacobian:
         self.n = off
         self.rows_for = {a: np.where(self.kk % 2 == a, self.kk, self.kk + 1) for a in (0, 1)}
         f = lambda x: network.residuals(x, data)
+        self.timing = {k: 0.0 for k in ("jac: tangents (host)", "jac: JVPs (device)", "jac: unpack (host)",
+                                         "jac: sparse build (host)")}
         self.f = jax.jit(f)
         self.jvps = jax.jit(jax.vmap(lambda x, v: jax.jvp(f, (x,), (v,))[1], in_axes=(None, 0)))
 
@@ -86,12 +88,19 @@ class SparseJacobian:
             groups += [("s", off, nt, nsp, a, j) for a in (0, 1) for j in colors]
         rows, cols, vals = [], [], []
         x = jnp.asarray(x)
+        T = self.timing
         for i0 in range(0, len(groups), self.batch):
             chunk = groups[i0:i0 + self.batch]
+            t = time.perf_counter()
             V = self._group_tangents(chunk)
             if len(chunk) < self.batch:  # keep one compiled shape
                 V = np.vstack([V, np.zeros((self.batch - len(chunk), self.n))])
-            out = np.asarray(self.jvps(x, jnp.asarray(V)))
+            V = jnp.asarray(V)
+            T["jac: tangents (host)"] += time.perf_counter() - t
+            t = time.perf_counter()
+            out = np.asarray(self.jvps(x, V))  # np.asarray waits for the device
+            T["jac: JVPs (device)"] += time.perf_counter() - t
+            t = time.perf_counter()
             for b, g in enumerate(chunk):
                 nz = np.nonzero(out[b])[0]
                 if g[0] == "p":
@@ -113,32 +122,52 @@ class SparseJacobian:
                 rows.append(nz)
                 cols.append(c)
                 vals.append(out[b, nz])
+            T["jac: unpack (host)"] += time.perf_counter() - t
+        t = time.perf_counter()
         m = self.kk.size
-        return sps.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(m, self.n))
+        J = sps.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(m, self.n))
+        T["jac: sparse build (host)"] += time.perf_counter() - t
+        return J
 
 
 def levenberg_marquardt(network, x0, data=None, max_iter=100, tol=1e-10, report=None, verbose=False, batch=64,
-                        time_limit=None, space_coloring=True):
+                        time_limit=None, space_coloring=True, profile=False):
     """Minimize sum(r**2). Stops when the relative decrease of the loss and the relative step are both below tol, or
     after max_iter Jacobians. report(x) -> dict is recorded with wall time after each accepted step.
+    profile: time each part of the iteration (setup, residuals, Jacobian pieces, normal equations, linear solves,
+    report) and print the split at the end; it is also returned in the last history entry under 'timing'.
     Returns (x, history)."""
+    t_setup = time.perf_counter()
     jac = SparseJacobian(network, data, batch, space_coloring)
+    T = jac.timing
+    T.update({"setup (coloring, first residual + compile)": 0.0, "residuals": 0.0, "normal equations (J^T J, host)": 0.0,
+              "linear solves (PARDISO, host)": 0.0, "report": 0.0})
+    n_solves, n_res = 0, 0
     t0 = time.time()
     x = np.asarray(x0, dtype=float)
     r = np.asarray(jac.f(x))
+    T["setup (coloring, first residual + compile)"] += time.perf_counter() - t_setup
     cost = float(r @ r)
     hist = [dict(iter=0, time=0.0, loss=cost, **(report(x) if report else {}))]
     mu, nu = 1e-3, 2.0
     for it in range(1, max_iter + 1):
         J = jac(x)
+        tt = time.perf_counter()
         g = J.T @ r
         A = (J.T @ J).tocsr()
         d = A.diagonal()
         d = np.maximum(d, 1e-12 * d.max())
+        T["normal equations (J^T J, host)"] += time.perf_counter() - tt
         accepted = False
         for _ in range(30):
+            tt = time.perf_counter()
             dx = _spd_solve(A + sps.diags(mu * d), -g)
+            T["linear solves (PARDISO, host)"] += time.perf_counter() - tt
+            n_solves += 1
+            tt = time.perf_counter()
             r_new = np.asarray(jac.f(x + dx))
+            T["residuals"] += time.perf_counter() - tt
+            n_res += 1
             cost_new = float(r_new @ r_new)
             pred = -(2 * g @ dx + dx @ (A @ dx))
             rho = (cost - cost_new) / pred if pred > 0 else -1.0
@@ -152,12 +181,27 @@ def levenberg_marquardt(network, x0, data=None, max_iter=100, tol=1e-10, report=
         rel_step = np.linalg.norm(dx) / (np.linalg.norm(x) + 1e-300)
         x, r, cost = x + dx, r_new, cost_new
         mu, nu = mu * max(1 / 3, 1 - (2 * rho - 1) ** 3), 2.0
-        hist.append(dict(iter=it, time=time.time() - t0, loss=cost, mu=mu, **(report(x) if report else {})))
+        tt = time.perf_counter()
+        rep_vals = report(x) if report else {}
+        T["report"] += time.perf_counter() - tt
+        hist.append(dict(iter=it, time=time.time() - t0, loss=cost, mu=mu, **rep_vals))
         if verbose:
             print(f"    LM {it}: loss {cost:.6e}, mu {mu:.1e}, step {rel_step:.1e}, {hist[-1]['time']:.1f} s",
                   flush=True)
         if (rel_decrease < tol and rel_step < np.sqrt(tol)) or (time_limit and hist[-1]["time"] > time_limit):
             break
+    total = time.time() - t0 + T["setup (coloring, first residual + compile)"]
+    timing = dict(T, total=total, iterations=hist[-1]["iter"], linear_solves=n_solves, residual_evals=n_res,
+                  unknowns=int(jac.n), jacobian_nnz=int(J.nnz) if hist[-1]["iter"] else 0)
+    hist[-1]["timing"] = timing
+    if profile:
+        known = sum(v for k, v in T.items())
+        print(f"    profile: {timing['iterations']} iterations, {n_solves} linear solves, {jac.n} unknowns, "
+              f"J nnz {timing['jacobian_nnz']}, total {total:.2f} s", flush=True)
+        for k, v in sorted(T.items(), key=lambda kv: -kv[1]):
+            print(f"      {k:44s} {v:7.2f} s  {100 * v / total:5.1f}%", flush=True)
+        print(f"      {'other (python loop, step logic)':44s} {total - known:7.2f} s  "
+              f"{100 * (total - known) / total:5.1f}%", flush=True)
     return x, hist
 
 

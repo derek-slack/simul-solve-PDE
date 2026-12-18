@@ -89,7 +89,7 @@ def estimate_ic(D, x_nodes, t_max=0.02):
 
 def run_colloc(D, noise, factors=(4,), weights=(1e6,), max_iter=50, rough_sigma=10.0, solver="gauss-newton",
                precond=None, lbfgs_iter=20000, stage_time=None, init="forward", al_rounds=0, stage_tol=1e-6,
-               adapt=(), adapt_share=0.5):
+               adapt=(), adapt_share=0.5, profile=False):
     """Continuation: solve on the first grid from the data interpolated onto it, then each later stage (a finer grid
     and/or a larger physics weight) from the previous solution interpolated onto its grid.
 
@@ -138,8 +138,10 @@ def run_colloc(D, noise, factors=(4,), weights=(1e6,), max_iter=50, rough_sigma=
         report = lambda p: errors(*[net._flat_to_vec(p)[1][k] for k in ("l1", "l2")])
         def minimize(x):
             if solver == "gauss-newton":
+                if profile:
+                    print(f"    [profile] stage {f}:", flush=True)
                 return levenberg_marquardt(net, x, max_iter=max_iter, tol=1e-10, report=report, verbose=False,
-                                           batch=32)
+                                           batch=32, profile=profile)
             scale = np.ones(np.size(x))
             if precond == "diag":
                 from simul_solve.gauss_newton import SparseJacobian
@@ -246,6 +248,8 @@ def main():
                     "the uniform --factors grids, e.g. 257 or 257,513")
     ap.add_argument("--adapt-share", type=float, default=0.5,
                     help="collocation: fraction of adapted-grid nodes that follow the gradient")
+    ap.add_argument("--profile", action="store_true",
+                    help="collocation, Gauss-Newton: print where each stage's time goes")
     ap.add_argument("--al-rounds", type=int, default=0,
                     help="collocation: augmented-Lagrangian rounds on the last grid (exact physics; use with noise)")
     ap.add_argument("--stage-tol", type=float, default=1e-6,
@@ -266,7 +270,8 @@ def main():
                                         solver=a.solver, precond=None if a.precond == "none" else a.precond,
                                         lbfgs_iter=a.lbfgs_iter, stage_time=a.stage_time, init=a.init,
                                         al_rounds=a.al_rounds, stage_tol=a.stage_tol,
-                                        adapt=[int(n) for n in a.adapt.split(",") if n], adapt_share=a.adapt_share)
+                                        adapt=[int(n) for n in a.adapt.split(",") if n], adapt_share=a.adapt_share,
+                                        profile=a.profile)
     else:
         hist, u_err, terms = run_pinn(D, a.seed, a.max_iter, time_limit=a.time_limit)
     print(f"  total {time.time() - t0:.1f} s, relative L2 error of u on the 256 x 100 grid {u_err:.3e}")
