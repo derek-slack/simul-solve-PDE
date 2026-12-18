@@ -347,3 +347,69 @@ def test_integral_scaling_still_recovers_D_from_sparse_sensors():
     p = Solver(net, "l-bfgs", {"maxiter": 5000, "atol": 1e-8}).fit(x0)
     _, th = net._flat_to_vec(p)
     assert abs(float(th["D"]) / D_true - 1) < 0.01, float(th["D"])
+
+
+# -------------------------------------------------------------------------------- residual form and Gauss-Newton
+def test_residuals_match_objective_and_jacobian_is_exact():
+    """sum(r^2) equals obj_func for every term type, and the colored sparse Jacobian equals the dense one."""
+    from simul_solve.gauss_newton import SparseJacobian
+    D_true = 0.5
+    net = heat_model(n_z=7, n_t=6)
+    net.set_boundary_condition("U", "z", (Dirichlet(0.1), Neumann(0.0)))
+    net.add_observation("s", lambda t, X, th, u, ops: X["U"][:, -1] ** 2, np.array([0.13, 0.31]), np.array([0.2, 0.1]))
+    net.add_scattered_data("U", {"t": np.array([0.05, 0.4]), "z": np.array([0.3, 0.77])}, np.array([0.5, 0.4]),
+                           sigma=0.1)
+    net.d_weight = 3.0
+    for scaling in ("raw", "integral"):
+        net.discretize(scaling=scaling)
+        x = net._vec_to_flat({"U": jnp.asarray(np.random.default_rng(1).uniform(0.1, 1, (6, 7)))}, {"D": D_true})
+        r = net.residuals(x)
+        assert np.isclose(float(jnp.sum(r ** 2)), float(net.obj_func(x)), rtol=1e-12)
+        J = SparseJacobian(net, batch=5)(x).toarray()
+        Jd = np.asarray(jax.jacfwd(net.residuals)(x))
+        assert np.max(np.abs(J - Jd)) < 1e-10 * np.max(np.abs(Jd))
+
+
+def test_gauss_newton_recovers_D_in_few_iterations():
+    from simul_solve.forward import ForwardSolver
+    D_true = 0.5
+    z_s, t_s = np.array([0.08, 0.27, 0.43, 0.61, 0.82, 0.97]), np.linspace(0.02, 0.48, 15)
+    net = heat_model(n_z=21, n_t=41)
+    Z, T = np.meshgrid(z_s, t_s)
+    net.add_scattered_data("U", {"t": T.ravel(), "z": Z.ravel()}, heat_exact(D_true, t_s, z_s).ravel(), sigma=1e-3)
+    net.discretize(scaling="integral")
+    net.p_weight = net.bc_weight = net.ic_weight = 1e6
+    x0 = ForwardSolver(net).initial_guess({"D": 0.3})
+    s = Solver(net, "gauss-newton", {"maxiter": 50, "atol": 1e-12})
+    _, th = net._flat_to_vec(s.fit(x0))
+    assert abs(float(th["D"]) / D_true - 1) < 0.01 and s.result["iterations"] < 30, (float(th["D"]), s.result)
+
+
+@pytest.mark.parametrize("left,right", [(Extrapolate(), Extrapolate()), (Dirichlet(0.1), Neumann(0.2)),
+                                        (Periodic(), Periodic())])
+def test_space_colored_jacobian_is_exact(left, right):
+    """Coloring in space as well as time (non-periodic 1-D, nonlinear equation, scattered and gridded data)."""
+    from simul_solve.gauss_newton import SparseJacobian
+    net = Network()
+    net.create_states(["U"], [["t", "x"]], [[{"Physics Min Max": [0, 1], "Data Min Max": [0.1, 0.9]},
+                                              {"Physics Min Max": [-1, 1], "Data Min Max": [-0.9, 0.95]}]],
+                      [{"Num PLP": 7, "Num DLP": 4}], [[{"Num PLP": 7, "Num DLP": 4}, {"Num PLP": 37, "Num DLP": 5}]])
+    net.create_parameters(["a", "b"], transforms={"b": "log"})
+    net.set_grid()
+    U, P = net.states["U"], net.parameters
+    net.set_physics_equation("U", lambda: -P["a"] * U * U.derivative["x"] + P["b"] * U.derivative["xx"])
+    net.set_boundary_condition("U", "x", (left, right))
+    net.set_initial_condition("U", np.zeros(37))
+    rng = np.random.default_rng(3)
+    xs = np.r_[-1.0, 1.0, rng.uniform(-1, 1, 30)]
+    net.add_scattered_data("U", {"t": rng.uniform(0, 1, 32), "x": xs}, rng.normal(size=32), sigma=0.1)
+    net.set_initial_roughness("U", 0.01)
+    data = {"U": rng.normal(size=(4, 5))}
+    net.discretize(scaling="integral")
+    x = net._vec_to_flat({"U": rng.normal(size=(7, 37))}, {"a": 0.7, "b": 0.05})
+    jac = SparseJacobian(net, data, batch=7)
+    assert jac.anchor is not None and (jac.period == 36) == isinstance(left, Periodic)
+    J = jac(x).toarray()
+    Jd = np.asarray(jax.jacfwd(lambda p: net.residuals(p, data))(x))
+    assert np.max(np.abs(J - Jd)) < 1e-10 * np.max(np.abs(Jd))
+    assert np.isclose(float(jnp.sum(net.residuals(x, data) ** 2)), float(net.obj_func(x, data)), rtol=1e-12)

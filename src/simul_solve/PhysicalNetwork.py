@@ -27,7 +27,7 @@ import sympy as sp
 from sympy.utilities.lambdify import lambdify
 
 from . import transforms as _tr
-from .boundary import Extrapolate, as_pair, central_difference
+from .boundary import Extrapolate, Periodic, as_pair, central_difference
 
 
 # --------------------------------------------------------------------------------------------------------- inputs
@@ -91,6 +91,7 @@ class Network:
         self.observations = []
         self.scattered = []
         self.data_sigma = {}
+        self.roughness = {}
         self.scaling = "raw"
         self.initial_conditions = {}
         self.operators = {}
@@ -170,6 +171,29 @@ class Network:
         """
         self.observations.append({"name": name, "fn": fn, "t": jnp.asarray(t_data, dtype=float),
                                   "data": jnp.asarray(data, dtype=float), "weight": float(weight), "sigma": sigma})
+
+    def set_initial_roughness(self, state, sigma):
+        """A prior that the initial state is smooth: residuals of d^2u/dx^2 at the first time row, for each spatial
+        dimension, with the state's boundary conditions. With 'integral' scaling the term is the integral of
+        (d^2u/dx^2 / sigma)^2 over space, independent of the grid (sigma: a typical curvature, in units of u per
+        length^2 times sqrt(length)); with 'raw' scaling it is the sum of (h^2 d^2u/dx^2 / sigma)^2. When the initial state is not given, data and the
+        physics may leave its fine-scale content undetermined (diffusion erases it before any later measurement), and
+        the fit is free to put noise there; a neural network avoids this through the smoothness it has built in."""
+        self.roughness[state] = float(sigma)
+
+    def _roughness_residuals(self, X, theta):
+        t0 = self.t_nodes[:1]
+        inputs = self.inputs.at(t0)
+        ops = Ops(self, t0, theta, inputs)
+        out = []
+        for s, sigma in self.roughness.items():
+            for dim in list(self.states[s].axes_map)[1:]:
+                d2 = ops.d(X[s][:1], dim + dim, like=s)[0]
+                if self.scaling == "integral":
+                    out.append(jnp.ravel(jnp.sqrt(self._space_weights(s)) * d2 / sigma))
+                else:
+                    out.append(jnp.ravel(self.mesh.grid[dim]["spacing"] ** 2 * d2 / sigma))
+        return out
 
     def set_data_sigma(self, sigmas):
         """Measurement standard deviation of each state's gridded data: the data term becomes sum((pred - data)/sigma)^2,
@@ -463,7 +487,9 @@ class Network:
         X, theta = self._flat_to_vec(x)
         theta = self._theta_full(theta)
         Xdot = self.node_rhs(self.t_nodes, X, theta)
+        rough = self._roughness_residuals(X, theta)
         return {
+            "prior": sum(jnp.sum(jnp.square(r)) for r in rough) if rough else 0.0,
             "physics": self.physics_error(X, theta, Xdot),
             "data": (self.data_error(X, data) + self.observation_error(X, theta, Xdot)
                      + self.scattered_error(X, Xdot)),
@@ -471,10 +497,167 @@ class Network:
             "initial": self.initial_error(X, theta),
         }
 
+    # ----------------------------------------------------------------------- residual form (for Gauss-Newton)
+    def residuals(self, x, data=None):
+        """The loss as one residual vector r, with obj_func(x) == sum(r**2). Every entry depends only on the parameters
+        and on the states at two adjacent time rows, kk and kk + 1 (see residual_intervals); the Gauss-Newton solver
+        uses this to color the Jacobian. Assumes an observation's value at a time depends only on the states then."""
+        X, theta = self._flat_to_vec(x)
+        theta = self._theta_full(theta)
+        t, nt = self.t_nodes, self.t_nodes.shape[0]
+        Xdot = self.node_rhs(t, X, theta)
+        parts = []
+        # physics defects
+        if self.method == "Hermite-Simpson":
+            tm = 0.5 * (t[1:] + t[:-1])
+            Xm = {s: 0.5 * (v[1:] + v[:-1]) + _bcast(self.dt_nodes, v[1:]) / 8.0 * (Xdot[s][:-1] - Xdot[s][1:])
+                  for s, v in X.items()}
+            Xdot_m = self.node_rhs(tm, Xm, theta)
+        for s, v in X.items():
+            dt = _bcast(self.dt_nodes, v[1:])
+            if self.method == "Hermite-Simpson":
+                d = (v[1:] - v[:-1]) - dt / 6.0 * (Xdot[s][:-1] + 4.0 * Xdot_m[s] + Xdot[s][1:])
+            else:
+                d = (v[1:] - v[:-1]) - dt / 2.0 * (Xdot[s][:-1] + Xdot[s][1:])
+            mask = self.states[s].dirichlet_mask()
+            if mask is not None:
+                d = d * (1.0 - mask)
+            if self.scaling == "integral":
+                d = d / dt * jnp.sqrt(dt * self._space_weights(s))
+            parts.append(jnp.sqrt(self.p_weight) * d.ravel())
+        # boundary
+        inputs = self.inputs.at(t)
+        for s, st in self.states.items():
+            for dim, (left, right) in st.bc.items():
+                a = jnp.moveaxis(X[s], st.axes_map[dim], -1)
+                for side, cond in (("left", left), ("right", right)):
+                    if cond.is_dirichlet:
+                        node = a[..., 0:1] if side == "left" else a[..., -1:]
+                        r = node - cond.boundary_value(a, t, theta, inputs)
+                        if self.scaling == "integral":
+                            w = _bcast(jnp.asarray(_trapz_weights(np.asarray(t))), r)
+                            for d2 in st.bc:
+                                if d2 != dim:
+                                    w = w * self.mesh.grid[d2]["spacing"]
+                            r = r * jnp.sqrt(w)
+                        parts.append(jnp.sqrt(self.bc_weight) * r.ravel())
+        # initial
+        if self.initial_conditions:
+            inputs0 = self.inputs.at(t[:1])
+            for s, value in self.initial_conditions.items():
+                x0 = value(theta, inputs0) if callable(value) else jnp.asarray(value)
+                r = X[s][0] - x0
+                if self.scaling == "integral":
+                    r = r * jnp.sqrt(self._space_weights(s))
+                parts.append(jnp.sqrt(self.ic_weight) * jnp.ravel(r))
+        # data (d_weight multiplies every data term, as in obj_func)
+        sw = jnp.sqrt(self.d_weight)
+        mesh = self._require_mesh()
+        for s, true in (data or {}).items():
+            if self.states[s].options.get("Num DLP", 0) == 0:
+                continue
+            pred = mesh.interpolate(s, X[s]) if mesh.has_data_grid(s) else X[s][:self.states[s].options["Num DLP"]]
+            parts.append(sw * jnp.ravel((pred - jnp.asarray(true)) / self.data_sigma.get(s, 1.0)))
+        for ob in self.observations:
+            tt = ob["t"]
+            inp = self.inputs.at(tt)
+            pred = ob["fn"](tt, self.states_at(tt, X, Xdot), theta, inp, Ops(self, tt, theta, inp))
+            parts.append(sw * jnp.sqrt(ob["weight"]) * jnp.ravel((pred - ob["data"]) / ob["sigma"]))
+        for e in self.scattered:
+            parts.append(sw * jnp.sqrt(e["weight"]) * (self.scattered_values(e, X, Xdot) - e["data"]) / e["sigma"])
+        parts += self._roughness_residuals(X, theta)
+        return jnp.concatenate([jnp.ravel(p) for p in parts])
+
+    def residual_intervals(self, data=None):
+        """For each entry of residuals(): the time interval kk whose two rows (kk, kk + 1) hold every state it uses."""
+        nt = int(self.t_nodes.shape[0])
+        row = lambda r: np.minimum(r, nt - 2)
+        out = []
+        for s, st in self.states.items():
+            out.append(np.broadcast_to(np.arange(nt - 1).reshape((-1,) + (1,) * (len(st.grid_shape) - 1)),
+                                       (nt - 1,) + st.grid_shape[1:]).ravel())
+        for s, st in self.states.items():
+            for dim, (left, right) in st.bc.items():
+                for cond in (left, right):
+                    if cond.is_dirichlet:
+                        shp = list(st.grid_shape)
+                        shp[st.axes_map[dim]] = 1
+                        out.append(np.broadcast_to(row(np.arange(nt)).reshape((-1,) + (1,) * (len(shp) - 1)),
+                                                   shp).ravel())
+        for s in self.initial_conditions:
+            out.append(np.zeros(int(np.prod(self.states[s].grid_shape[1:])), int))
+        mesh = self._require_mesh()
+        for s, true in (data or {}).items():
+            st = self.states[s]
+            if st.options.get("Num DLP", 0) == 0:
+                continue
+            shape = np.shape(true)
+            if mesh.has_data_grid(s) and "t" in mesh.interp[s]:
+                kk = np.asarray(mesh.interp[s]["t"][0])
+            else:
+                kk = row(np.arange(shape[0]))
+            out.append(np.broadcast_to(kk.reshape((-1,) + (1,) * (len(shape) - 1)), shape).ravel())
+        for ob in self.observations:
+            tn = np.asarray(self.t_nodes)
+            kk = np.clip(np.searchsorted(tn, np.asarray(ob["t"]), side="right") - 1, 0, nt - 2)
+            shape = ob["data"].shape
+            out.append(np.broadcast_to(kk.reshape((-1,) + (1,) * (len(shape) - 1)), shape).ravel())
+        for e in self.scattered:
+            out.append(np.asarray(e["k"]))
+        for s in self.roughness:
+            st = self.states[s]
+            out += [np.zeros(int(np.prod(st.grid_shape[1:])), int)] * (len(st.grid_shape) - 1)
+        return np.concatenate(out).astype(int)
+
+    def residual_space_anchors(self, data=None):
+        """(anchors, period): for each entry of residuals() a spatial node index such that every state node it uses
+        lies within a few nodes of it (see gauss_newton.SPACE_RADIUS), measured around the circle of period nodes
+        when the dimension is periodic (period = n - 1: the end nodes are one point), else period None.
+        None where no such index exists: observations (arbitrary functions of the state), more than one spatial
+        dimension, or periodic conditions on some states only; the Jacobian is then colored in time only."""
+        dims = {d for st in self.states.values() for d in list(st.axes_map)[1:]}
+        if len(dims) != 1 or self.observations:
+            return None
+        periodic = [all(isinstance(c, Periodic) for pair in st.bc.values() for c in pair)
+                    for st in self.states.values()]
+        partly = [any(isinstance(c, Periodic) for pair in st.bc.values() for c in pair) for st in self.states.values()]
+        if any(partly) and not all(periodic):
+            return None
+        period = (next(iter(self.states.values())).grid_shape[1] - 1) if all(periodic) else None
+        nt = int(self.t_nodes.shape[0])
+        out = []
+        for st in self.states.values():
+            nx = st.grid_shape[1]
+            out.append(np.tile(np.arange(nx), nt - 1))
+        for st in self.states.values():
+            nx = st.grid_shape[1]
+            for left, right in st.bc.values():
+                for cond, node in ((left, 0), (right, nx - 1)):
+                    if cond.is_dirichlet:
+                        out.append(np.full(nt, node))
+        for s in self.initial_conditions:
+            out.append(np.arange(self.states[s].grid_shape[1]))
+        mesh = self._require_mesh()
+        for s, true in (data or {}).items():
+            st = self.states[s]
+            if st.options.get("Num DLP", 0) == 0:
+                continue
+            shape = np.shape(true)
+            dim = list(st.axes_map)[1]
+            j = (np.asarray(mesh.interp[s][dim][0]) if mesh.has_data_grid(s) and dim in mesh.interp[s]
+                 else np.arange(shape[1]))
+            out.append(np.broadcast_to(j[None, :], shape).ravel())
+        for e in self.scattered:
+            idx = e["stencils"][0][0]
+            out.append(idx[:, 0] + (2 if idx.shape[1] == 4 else 0))
+        for s in self.roughness:
+            out.append(np.arange(self.states[s].grid_shape[1]))
+        return np.concatenate(out).astype(int), period
+
     def obj_func(self, x, data=None):
         L = self.loss_terms(x, data)
         return (self.p_weight * L["physics"] + self.d_weight * L["data"] + self.bc_weight * L["boundary"]
-                + self.ic_weight * L["initial"])
+                + self.ic_weight * L["initial"] + L["prior"])
 
     # --------------------------------------------------------------------------------- packing
     def _flat_to_vec(self, x):
@@ -718,8 +901,9 @@ class Mesh:
 class Solver:
     def __init__(self, network: Network, solver="l-bfgs", solver_options=None):
         self._set_options(solver_options or {})
-        if solver != "l-bfgs":
+        if solver not in ("l-bfgs", "gauss-newton"):
             raise NotImplementedError(f"solver '{solver}'")
+        self.method = solver
         import optax
         import optax.tree
 
@@ -753,6 +937,16 @@ class Solver:
         self.tol = options["atol"]
 
     def fit(self, x0, data=None):
+        """Minimize the network's loss from x0. 'gauss-newton' (Levenberg-Marquardt with a sparse Jacobian, see
+        gauss_newton.py) uses options maxiter (default 100 there) and atol as its relative tolerance."""
+        if self.method == "gauss-newton":
+            from .gauss_newton import levenberg_marquardt
+            x, hist = levenberg_marquardt(self.network, x0, data, max_iter=self.options.get("maxiter", 100),
+                                          tol=self.options.get("atol", 1e-10),
+                                          verbose=self.options.get("verbose", False))
+            self.history = hist
+            self.result = {"iterations": hist[-1]["iter"], "loss": hist[-1]["loss"]}
+            return jnp.asarray(x)
         import optax.tree
         fun = lambda x: self.obj_func(x, data)
         final, state = self.run_opt(jnp.asarray(x0), fun, self.opt, max_iter=self.max_iter, tol=self.tol)

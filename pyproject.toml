@@ -13,6 +13,7 @@ dependencies = ["jax", "optax", "sympy", "numpy"]
 
 [project.optional-dependencies]
 forward = ["diffrax"]
+fast = ["pypardiso"]  # sparse direct solver for the Gauss-Newton solver
 test = ["pytest", "diffrax"]
 examples = ["matplotlib", "scipy", "diffrax"]
 

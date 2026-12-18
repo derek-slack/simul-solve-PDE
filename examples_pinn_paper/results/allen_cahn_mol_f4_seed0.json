@@ -1,0 +1,21 @@
+{
+ "problem": "allen_cahn",
+ "method": "mol",
+ "args": {
+  "method": "mol",
+  "seed": 0,
+  "nx_factor": 4,
+  "dt": 0.005,
+  "weight": 1000000.0,
+  "rough_sigma": 15.0,
+  "gn_iter": 40,
+  "time_limit": 1800
+ },
+ "history": [
+  {
+   "iter": 0,
+   "time": 0.956146240234375,
+   "err": 7.082434983204058e-06
+  }
+ ]
+}

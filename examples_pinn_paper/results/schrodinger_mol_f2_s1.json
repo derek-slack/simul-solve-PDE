@@ -1,0 +1,21 @@
+{
+ "problem": "schrodinger",
+ "method": "mol",
+ "args": {
+  "method": "mol",
+  "nx_factor": 2,
+  "nt_stride": 1,
+  "weight": 1000000.0,
+  "gn_iter": 40,
+  "windows": 1,
+  "seed": 0,
+  "time_limit": 1800
+ },
+ "history": [
+  {
+   "iter": 0,
+   "time": 1.2986462116241455,
+   "err": 0.0004530897825032754
+  }
+ ]
+}

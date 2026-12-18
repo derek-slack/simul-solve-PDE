@@ -1,0 +1,185 @@
+"""Burgers inverse problem of Raissi, Perdikaris & Karniadakis (2019), Section 4.1 (continuous-time identification).
+
+    u_t + lambda1 u u_x - lambda2 u_xx = 0,  x in [-1, 1], t in [0, 0.99];  true lambda1 = 1, lambda2 = 0.01/pi
+
+Data: N = 2000 points drawn at random from the 256 x 100 reference solution (burgers_shock.mat), with 0% or 1% noise
+(noise = 0.01 * std(u) * randn, as in the original code). No initial or boundary conditions are given to either
+method. Both start from lambda1 = 0, lambda2 = exp(-6), as in the original code.
+
+Collocation: U on a 100 x (255 * nx_factor + 1) grid (every data point is a grid node), Hermite-Simpson in time,
+central differences in space, scattered-data term, 'integral' scaling, Gauss-Newton. A weak roughness prior on the
+unobserved initial state stands in for a network's built-in smoothness (diffusion leaves its fine scales
+undetermined by later data).
+
+PINN: 9 layers x 20 tanh neurons; loss = mean (u - data)^2 + mean f^2 at the data points, as in the original code.
+
+Both use the same L-BFGS (optax, float64) on the same machine. Errors are recorded against wall time.
+
+    python burgers_inverse.py --method colloc --noise 0.0
+    python burgers_inverse.py --method pinn --noise 0.01 --seed 1
+"""
+
+import argparse
+import json
+import os
+import time
+
+import jax
+
+jax.config.update("jax_enable_x64", True)
+import jax.numpy as jnp  # noqa: E402
+import numpy as np  # noqa: E402
+import scipy.io  # noqa: E402
+from scipy.interpolate import griddata  # noqa: E402
+
+from common import flatten, init_mlp, lbfgs_history, mlp  # noqa: E402
+from simul_solve import Network  # noqa: E402
+from simul_solve.gauss_newton import levenberg_marquardt  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+L1, L2 = 1.0, 0.01 / np.pi
+
+
+def load_data(noise, seed, n_u=2000):
+    d = scipy.io.loadmat(os.path.join(HERE, "data", "burgers_shock.mat"))
+    x, t, U = d["x"].ravel(), d["t"].ravel(), np.real(d["usol"]).T  # U: (100, 256)
+    T, X = np.meshgrid(t, x, indexing="ij")
+    rng = np.random.default_rng(seed)
+    idx = rng.choice(U.size, n_u, replace=False)
+    tq, xq, uq = T.ravel()[idx], X.ravel()[idx], U.ravel()[idx]
+    uq = uq + noise * np.std(uq) * rng.standard_normal(uq.shape)
+    return dict(x=x, t=t, U=U, tq=tq, xq=xq, uq=uq)
+
+
+def errors(l1, l2):
+    return dict(lambda1=float(l1), lambda2=float(l2), e1=100 * abs(float(l1) - L1) / L1,
+                e2=100 * abs(float(l2) - L2) / L2)
+
+
+# ----------------------------------------------------------------------------------------------- collocation
+def build_colloc(D, noise, nx_factor, rough_sigma):
+    nt, nx = D["t"].size, (D["x"].size - 1) * nx_factor + 1
+    net = Network()
+    net.create_states(["U"], [["t", "x"]], [[[D["t"][0], D["t"][-1]], [-1.0, 1.0]]],
+                      [{"Num PLP": nt, "Num DLP": 0}], [[{"Num PLP": nt}, {"Num PLP": nx}]])
+    net.create_parameters(["l1", "l2"], transforms={"l2": "log"})
+    net.set_grid()
+    U, P = net.states["U"], net.parameters
+    net.set_physics_equation("U", lambda: -P["l1"] * U * U.derivative["x"] + P["l2"] * U.derivative["xx"])
+    sigma = max(noise * np.std(D["uq"]), 1e-3)  # clean data: a nominal 1e-3
+    net.add_scattered_data("U", {"t": D["tq"], "x": D["xq"]}, D["uq"], sigma=sigma)
+    if rough_sigma:
+        net.set_initial_roughness("U", rough_sigma)
+    net.discretize("Hermite-Simpson", scaling="integral")
+    return net
+
+
+def run_colloc(D, noise, factors=(4,), weights=(1e6,), max_iter=50, rough_sigma=10.0):
+    """Continuation: solve on the first grid from the data interpolated onto it, then each later stage (a finer grid
+    and/or a larger physics weight) from the previous solution interpolated onto its grid."""
+    hist, t_off, it_off, prev = [], 0.0, 0, None
+    for f, weight in zip(factors, weights):
+        t_build = time.time()
+        net = build_colloc(D, noise, f, rough_sigma)
+        net.p_weight = weight
+        tg, xg = np.meshgrid(np.asarray(net.t_nodes), net.coords["x"], indexing="ij")
+        if prev is None:  # the scattered data interpolated onto the grid (nearest-neighbour outside their hull)
+            pts = np.c_[D["tq"], D["xq"]]
+            U0 = griddata(pts, D["uq"], (tg, xg), method="linear")
+            U0 = np.where(np.isnan(U0), griddata(pts, D["uq"], (tg, xg), method="nearest"), U0)
+            th0 = {"l1": 0.0, "l2": np.exp(-6.0)}
+        else:
+            xp, Up, th0 = prev
+            U0 = np.stack([np.interp(net.coords["x"], xp, row) for row in Up])
+        x = net._vec_to_flat({"U": U0}, th0)
+        report = lambda p: errors(*[net._flat_to_vec(p)[1][k] for k in ("l1", "l2")])
+        x, h = levenberg_marquardt(net, x, max_iter=max_iter, tol=1e-10, report=report, verbose=False, batch=32)
+        t_off += time.time() - t_build - h[-1]["time"]  # count the setup too
+        for r in h[(1 if hist else 0):]:
+            hist.append(dict(r, time=r["time"] + t_off, iter=r["iter"] + it_off, nx_factor=f, p_weight=weight))
+        t_off, it_off = hist[-1]["time"], hist[-1]["iter"]
+        X, th = net._flat_to_vec(jnp.asarray(x))
+        prev = (np.asarray(net.coords["x"]), np.asarray(X["U"]), {k: float(v) for k, v in th.items()})
+        print(f"  grid x{f} ({X['U'].shape[1]} nodes), p_weight {weight:.0e}: {h[-1]['iter']} it, total {hist[-1]['time']:.1f} s, "
+              f"lambda1 {hist[-1]['lambda1']:.6f} ({hist[-1]['e1']:.3f}%), lambda2 {hist[-1]['lambda2']:.7f} "
+              f"({hist[-1]['e2']:.3f}%)", flush=True)
+    np.save(os.path.join(HERE, "results", f"burgers_colloc_U_noise{noise:g}.npy"), prev[1])
+    U_grid = prev[1][:, ::factors[-1]]
+    u_err = np.linalg.norm(U_grid - D["U"]) / np.linalg.norm(D["U"])
+    return hist, float(u_err), {k: float(v) for k, v in net.loss_terms(jnp.asarray(x)).items()}
+
+
+# ------------------------------------------------------------------------------------------------------ PINN
+def run_pinn(D, seed, max_iter=50000, chunk=1000, time_limit=None):
+    layers = [2] + [20] * 8 + [1]
+    lb = jnp.array([D["t"].min(), D["x"].min()])
+    ub = jnp.array([D["t"].max(), D["x"].max()])
+    net0 = init_mlp(jax.random.PRNGKey(seed), layers)
+    theta0 = {"net": net0, "l1": jnp.array(0.0), "l2": jnp.array(-6.0)}
+    p0, unravel = flatten(theta0)
+    tq, xq, uq = jnp.asarray(D["tq"]), jnp.asarray(D["xq"]), jnp.asarray(D["uq"])
+
+    def u_fn(params, t, x):
+        return mlp(params, jnp.stack([t, x]), lb, ub)[0]
+
+    def residual(th, t, x):
+        u = u_fn(th["net"], t, x)
+        u_t = jax.grad(u_fn, 1)(th["net"], t, x)
+        u_x = jax.grad(u_fn, 2)(th["net"], t, x)
+        u_xx = jax.grad(jax.grad(u_fn, 2), 2)(th["net"], t, x)
+        return u_t + th["l1"] * u * u_x - jnp.exp(th["l2"]) * u_xx
+
+    @jax.jit
+    def loss(p):
+        th = unravel(p)
+        u = jax.vmap(u_fn, (None, 0, 0))(th["net"], tq, xq)
+        f = jax.vmap(residual, (None, 0, 0))(th, tq, xq)
+        return jnp.mean((u - uq) ** 2) + jnp.mean(f ** 2)
+
+    report = lambda p: errors(unravel(p)["l1"], jnp.exp(unravel(p)["l2"]))
+    p, hist = lbfgs_history(loss, p0, max_iter, chunk, report, tol=1e-12, time_limit=time_limit)
+    th = unravel(p)
+    T, X = np.meshgrid(D["t"], D["x"], indexing="ij")
+    u_pred = np.asarray(jax.vmap(u_fn, (None, 0, 0))(th["net"], jnp.asarray(T.ravel()), jnp.asarray(X.ravel())))
+    u_err = np.linalg.norm(u_pred.reshape(T.shape) - D["U"]) / np.linalg.norm(D["U"])
+    print(f"  PINN: {hist[-1]['iter']} it, {hist[-1]['time']:.1f} s, lambda1 {hist[-1]['lambda1']:.6f} "
+          f"({hist[-1]['e1']:.3f}%), lambda2 {hist[-1]['lambda2']:.7f} ({hist[-1]['e2']:.3f}%)", flush=True)
+    return hist, float(u_err), {}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--method", choices=["colloc", "pinn"], required=True)
+    ap.add_argument("--noise", type=float, default=0.0)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--max-iter", type=int, default=50000)
+    ap.add_argument("--time-limit", type=float)
+    ap.add_argument("--factors", default="4", help="collocation: grids (physics nodes per data spacing in x), "
+                    "coarse to fine, e.g. 4,8,16")
+    ap.add_argument("--weights", default=None, help="collocation: physics weight per stage (default 1e6 each)")
+    ap.add_argument("--rough-sigma", type=float, default=10.0, help="collocation: initial-roughness prior, typical curvature (0: none)")
+    ap.add_argument("--gn-iter", type=int, default=50, help="collocation: Gauss-Newton iterations per stage")
+    ap.add_argument("--out", default=os.path.join(HERE, "results"))
+    a = ap.parse_args()
+    D = load_data(a.noise, a.seed)
+    print(f"Burgers inverse, {a.method}, noise {a.noise:.0%}, seed {a.seed}", flush=True)
+    t0 = time.time()
+    if a.method == "colloc":
+        os.makedirs(a.out, exist_ok=True)
+        factors = [int(f) for f in a.factors.split(",")]
+        weights = [float(w) for w in a.weights.split(",")] if a.weights else [1e6] * len(factors)
+        hist, u_err, terms = run_colloc(D, a.noise, factors, weights, a.gn_iter,
+                                        rough_sigma=a.rough_sigma)
+    else:
+        hist, u_err, terms = run_pinn(D, a.seed, a.max_iter, time_limit=a.time_limit)
+    print(f"  total {time.time() - t0:.1f} s, relative L2 error of u on the 256 x 100 grid {u_err:.3e}")
+    os.makedirs(a.out, exist_ok=True)
+    tag = f"_f{a.factors.replace(',', '-')}" + (f"_w{a.weights.replace(',', '-')}" if a.weights else "") \
+        if a.method == "colloc" else ""
+    with open(os.path.join(a.out, f"burgers_{a.method}_noise{a.noise:g}_seed{a.seed}{tag}.json"), "w") as f:
+        json.dump(dict(problem="burgers_inverse", method=a.method, noise=a.noise, seed=a.seed, u_rel_l2=u_err, args=vars(a),
+                       loss_terms=terms, history=hist), f, indent=1)
+
+
+if __name__ == "__main__":
+    main()
