@@ -290,19 +290,60 @@ def test_equation_with_default_arguments_counts_as_sympy():
     assert np.allclose(np.asarray(out), 2.0)
 
 
-def test_equation_with_default_arguments_counts_as_sympy():
-    """lambda expr=expr: expr (the usual way to bind a loop variable) is a no-argument sympy equation."""
-    net = one_d_network(11)
-    expr = 2 * net.states["U"].sym
-    net.set_physics_equation("U", lambda expr=expr: expr)
-    out = net.states["U"].physics_equation(net.t_nodes, {"U": jnp.ones((3, 11))}, {}, {}, Ops(net, net.t_nodes, {}, {}))
-    assert np.allclose(np.asarray(out), 2.0)
+# ------------------------------------------------------------------------- scattered data, sigma, integral scaling
+def test_scattered_data_exact_for_cubic_fields():
+    """Cubic Hermite in time and cubic Lagrange in space reproduce a field cubic in both, at points off the grid."""
+    net = one_d_network(9, n_t=6, z_range=(-1.0, 2.0))
+    t, z = np.asarray(net.t_nodes), np.asarray(net.coords["z"])
+    g = lambda t: 1 + t - 2 * t ** 2 + 0.5 * t ** 3
+    dg = lambda t: 1 - 4 * t + 1.5 * t ** 2
+    p = lambda z: z ** 3 - 2 * z + 0.3
+    rng = np.random.default_rng(0)
+    tq, zq = rng.uniform(0, 1, 50), rng.uniform(-1, 2, 50)
+    tq[:2], zq[:2] = [0.0, 1.0], [-1.0, 2.0]  # the corners too
+    net.add_scattered_data("U", {"t": tq, "z": zq}, g(tq) * p(zq))
+    X = {"U": jnp.asarray(np.outer(g(t), p(z)))}
+    Xd = {"U": jnp.asarray(np.outer(dg(t), p(z)))}
+    got = np.asarray(net.scattered_values(net.scattered[0], X, Xd))
+    assert np.max(np.abs(got - g(tq) * p(zq))) < 1e-12
+    assert float(net.scattered_error(X, Xd)) < 1e-20
 
 
-def test_equation_with_default_arguments_counts_as_sympy():
-    """lambda expr=expr: expr (the usual way to bind a loop variable) is a no-argument sympy equation."""
-    net = one_d_network(11)
-    expr = 2 * net.states["U"].sym
-    net.set_physics_equation("U", lambda expr=expr: expr)
-    out = net.states["U"].physics_equation(net.t_nodes, {"U": jnp.ones((3, 11))}, {}, {}, Ops(net, net.t_nodes, {}, {}))
-    assert np.allclose(np.asarray(out), 2.0)
+def test_data_sigma_scales_the_data_term():
+    net = two_d_with_data(np.array([0.0, 0.5, 1.0]), np.array([0.0, 2.0]))
+    U = jnp.zeros((11, 9))
+    base = float(net.data_error({"U": U}, {"U": np.ones((3, 2))}))
+    net.set_data_sigma({"U": 0.1})
+    assert np.isclose(float(net.data_error({"U": U}, {"U": np.ones((3, 2))})), 100 * base)
+
+
+@pytest.mark.parametrize("method", ["Hermite-Simpson", "trapezoid"])
+def test_integral_scaling_is_grid_independent(method):
+    """u = t with du/dt = 0 has residual 1 everywhere: the scaled physics term is the area of the domain on any grid,
+    and the raw term is not."""
+    out = {}
+    for n_t, n_z in ((11, 9), (41, 33)):
+        net = one_d_network(n_z, n_t=n_t, z_range=(0.0, 2.0), t_range=(0.0, 0.5))
+        net.set_physics_equation("U", lambda t, X, th, u, ops: jnp.zeros_like(X["U"]))
+        X = {"U": jnp.tile(net.t_nodes[:, None], (1, n_z))}
+        net.discretize(method, scaling="integral")
+        out[("integral", n_t)] = float(net.physics_error(X, {}))
+        net.discretize(method)
+        out[("raw", n_t)] = float(net.physics_error(X, {}))
+    assert np.isclose(out[("integral", 11)], 1.0) and np.isclose(out[("integral", 41)], 1.0)
+    assert not np.isclose(out[("raw", 11)], out[("raw", 41)])
+
+
+def test_integral_scaling_still_recovers_D_from_sparse_sensors():
+    D_true = 0.5
+    z_s, t_s = np.array([0.08, 0.27, 0.43, 0.61, 0.82, 0.97]), np.linspace(0.02, 0.48, 15)
+    net = heat_model(n_z=21, n_t=41)
+    Z, T = np.meshgrid(z_s, t_s)
+    net.add_scattered_data("U", {"t": T.ravel(), "z": Z.ravel()}, heat_exact(D_true, t_s, z_s).ravel(), sigma=1e-3)
+    net.discretize(scaling="integral")
+    net.p_weight = net.bc_weight = net.ic_weight = 1e6
+    from simul_solve.forward import ForwardSolver
+    x0 = ForwardSolver(net).initial_guess({"D": 0.3})
+    p = Solver(net, "l-bfgs", {"maxiter": 5000, "atol": 1e-8}).fit(x0)
+    _, th = net._flat_to_vec(p)
+    assert abs(float(th["D"]) / D_true - 1) < 0.01, float(th["D"])

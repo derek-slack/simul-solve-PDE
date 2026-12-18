@@ -18,6 +18,7 @@ and data grids, interpolation). Equations are sympy expressions or JAX callables
 import inspect
 import warnings
 from collections import Counter
+from itertools import product
 
 import jax
 import jax.numpy as jnp
@@ -88,6 +89,9 @@ class Network:
         self.input_symbols = {}
         self.inputs = Inputs()
         self.observations = []
+        self.scattered = []
+        self.data_sigma = {}
+        self.scaling = "raw"
         self.initial_conditions = {}
         self.operators = {}
         self.states_map = None
@@ -166,6 +170,69 @@ class Network:
         """
         self.observations.append({"name": name, "fn": fn, "t": jnp.asarray(t_data, dtype=float),
                                   "data": jnp.asarray(data, dtype=float), "weight": float(weight), "sigma": sigma})
+
+    def set_data_sigma(self, sigmas):
+        """Measurement standard deviation of each state's gridded data: the data term becomes sum((pred - data)/sigma)^2,
+        a negative log-likelihood up to a constant. Default 1."""
+        self.data_sigma.update(sigmas)
+
+    def add_scattered_data(self, state, coords, values, sigma=1.0, weight=1.0, space="cubic"):
+        """Measurements of a state at scattered points: ``coords`` maps every dimension of the state (time included) to
+        an array of point coordinates, all the same length as ``values``.
+
+        Between time nodes the state comes from the cubic Hermite polynomial that Hermite-Simpson collocates; in space
+        from 4-point Lagrange interpolation per dimension (``space='cubic'``, third order) or linear interpolation.
+        Build the mesh first: the stencils are computed here.
+        """
+        mesh = self._require_mesh()
+        st = self.states[state]
+        values = jnp.asarray(values, dtype=float).ravel()
+        n = values.shape[0]
+        tq = np.asarray(coords["t"], float).ravel()
+        tn = np.asarray(mesh.t_nodes)
+        if tq.size != n or tq.min() < tn[0] - 1e-12 or tq.max() > tn[-1] + 1e-12:
+            raise ValueError(f"scattered data for '{state}': times must match values in length and lie in the grid")
+        k = np.clip(np.searchsorted(tn, tq, side="right") - 1, 0, tn.size - 2)
+        stencils = []
+        for dim in list(st.axes_map)[1:]:
+            xp = np.asarray(mesh.grid[dim]["coords"])
+            xq = np.asarray(coords[dim], float).ravel()
+            if xq.size != n:
+                raise ValueError(f"scattered data for '{state}': coordinate '{dim}' has {xq.size} points, not {n}")
+            if xq.min() < xp[0] - 1e-12 or xq.max() > xp[-1] + 1e-12:
+                raise ValueError(f"scattered data for '{state}': '{dim}' outside the physics range")
+            stencils.append(_interp_stencil(xp, xq, space))
+        self.scattered.append({"state": state, "k": jnp.asarray(k), "s": jnp.asarray((tq - tn[k]) / (tn[k + 1] - tn[k])),
+                               "h": jnp.asarray(tn[k + 1] - tn[k]), "stencils": stencils, "data": values,
+                               "sigma": sigma, "weight": float(weight)})
+
+    def scattered_values(self, entry, X, Xdot):
+        """Model values at the points of one scattered-data entry."""
+        x, xd = X[entry["state"]], Xdot[entry["state"]]
+        k, s, h = entry["k"], entry["s"], entry["h"]
+
+        def spatial(a, kk):
+            out = 0.0
+            for combo in product(*[range(idx.shape[1]) for idx, _ in entry["stencils"]]):
+                w = 1.0
+                index = [kk]
+                for (idx, wts), c in zip(entry["stencils"], combo):
+                    index.append(idx[:, c])
+                    w = w * wts[:, c]
+                out = out + w * a[tuple(index)]
+            return out
+
+        h00, h10 = 2 * s ** 3 - 3 * s ** 2 + 1, s ** 3 - 2 * s ** 2 + s
+        h01, h11 = -2 * s ** 3 + 3 * s ** 2, s ** 3 - s ** 2
+        return (h00 * spatial(x, k) + h10 * h * spatial(xd, k) + h01 * spatial(x, k + 1)
+                + h11 * h * spatial(xd, k + 1))
+
+    def scattered_error(self, X, Xdot):
+        total = 0.0
+        for e in self.scattered:
+            r = (self.scattered_values(e, X, Xdot) - e["data"]) / e["sigma"]
+            total = total + e["weight"] * jnp.sum(jnp.square(r))
+        return total
 
     # --------------------------------------------------------------------------------------------- grid
     def set_grid(self):
@@ -261,11 +328,21 @@ class Network:
         return self.node_rhs(self.t_nodes if t is None else t, X, self._theta_full(theta))
 
     # ------------------------------------------------------------------------------------ discretisation
-    def discretize(self, method="Hermite-Simpson"):
-        """Collocation in time. The mesh may be built before or after; it is read when the loss is evaluated."""
+    def discretize(self, method="Hermite-Simpson", scaling="raw"):
+        """Collocation in time. The mesh may be built before or after; it is read when the loss is evaluated.
+
+        scaling 'raw' (the original): physics, boundary and initial terms are plain sums of squared defects and
+        residuals, so their weight relative to the data changes with the grid (a defect is about dt times the equation
+        residual). 'integral': each defect is divided by its dt and the squares are integrated over space and time
+        (trapezoid weights in space), boundary residuals over time and initial residuals over space. These terms then
+        approximate grid-independent integrals, and p_weight, bc_weight and ic_weight keep their meaning when the
+        mesh is refined.
+        """
         if method not in ("Hermite-Simpson", "trapezoid"):
             raise NotImplementedError(f"unknown method '{method}'")
-        self.method = method
+        if scaling not in ("raw", "integral"):
+            raise ValueError("scaling must be 'raw' or 'integral'")
+        self.method, self.scaling = method, scaling
 
         def physics_loss(X, theta, Xdot=None):
             t, dt_nodes = self.t_nodes, self.dt_nodes
@@ -285,7 +362,10 @@ class Network:
                 mask = self.states[s].dirichlet_mask()
                 if mask is not None:
                     defect = defect * (1.0 - mask)
-                total = total + jnp.sum(jnp.square(defect))
+                if self.scaling == "integral":
+                    total = total + jnp.sum(jnp.square(defect / dt) * dt * self._space_weights(s))
+                else:
+                    total = total + jnp.sum(jnp.square(defect))
             return total
 
         self.physics_error = physics_loss
@@ -301,7 +381,14 @@ class Network:
                 for side, cond in (("left", left), ("right", right)):
                     if cond.is_dirichlet:
                         node = a[..., 0:1] if side == "left" else a[..., -1:]
-                        total = total + jnp.sum(jnp.square(node - cond.boundary_value(a, t, theta, inputs)))
+                        r2 = jnp.square(node - cond.boundary_value(a, t, theta, inputs))
+                        if self.scaling == "integral":  # over time and the other spatial dimensions
+                            w = _bcast(jnp.asarray(_trapz_weights(np.asarray(t))), r2)
+                            for d2 in st.bc:
+                                if d2 != dim:
+                                    w = w * self.mesh.grid[d2]["spacing"]
+                            r2 = r2 * w
+                        total = total + jnp.sum(r2)
         return total
 
     def initial_error(self, X, theta):
@@ -311,8 +398,19 @@ class Network:
         inputs0 = self.inputs.at(self.t_nodes[:1])
         for s, value in self.initial_conditions.items():
             x0 = value(theta, inputs0) if callable(value) else jnp.asarray(value)
-            total = total + jnp.sum(jnp.square(X[s][0] - x0))
+            r2 = jnp.square(X[s][0] - x0)
+            if self.scaling == "integral":
+                r2 = r2 * self._space_weights(s)
+            total = total + jnp.sum(r2)
         return total
+
+    def _space_weights(self, s):
+        """Trapezoid quadrature weights over the spatial grid of state s (1.0 for a state with no space)."""
+        st = self.states[s]
+        w = np.ones(())
+        for dim in list(st.axes_map)[1:]:
+            w = np.multiply.outer(w, _trapz_weights(np.asarray(self.mesh.grid[dim]["coords"])))
+        return jnp.asarray(w)
 
     def data_error(self, X_dict, data_dict):
         """Measured states on each state's data grid, interpolated from the physics grid by the mesh.
@@ -334,7 +432,7 @@ class Network:
             if predicted.shape != true_data.shape:
                 raise ValueError(f"Shape mismatch in data_error for state '{state_name}': predicted "
                                  f"{predicted.shape}, data {true_data.shape}")
-            data_loss += jnp.sum(jnp.square(predicted - true_data))
+            data_loss += jnp.sum(jnp.square((predicted - true_data) / self.data_sigma.get(state_name, 1.0)))
         return data_loss
 
     def states_at(self, t_query, X, Xdot):
@@ -367,7 +465,8 @@ class Network:
         Xdot = self.node_rhs(self.t_nodes, X, theta)
         return {
             "physics": self.physics_error(X, theta, Xdot),
-            "data": self.data_error(X, data) + self.observation_error(X, theta, Xdot),
+            "data": (self.data_error(X, data) + self.observation_error(X, theta, Xdot)
+                     + self.scattered_error(X, Xdot)),
             "boundary": self.boundary_error(X, theta),
             "initial": self.initial_error(X, theta),
         }
@@ -395,6 +494,37 @@ class Network:
                  for n in self.parameters]
         parts += [jnp.ravel(jnp.asarray(X[name], dtype=float)) for name in self.states]
         return jnp.concatenate(parts)
+
+
+def _trapz_weights(x):
+    """Trapezoid-rule weights for nodes x (on a periodic grid the two end nodes are one point, so they sum to one
+    full weight there, as they should)."""
+    x = np.asarray(x, float)
+    w = np.zeros_like(x)
+    dx = np.diff(x)
+    w[:-1] += dx / 2
+    w[1:] += dx / 2
+    return w
+
+
+def _interp_stencil(xp, xq, space):
+    """Indices (n, m) and weights (n, m) interpolating from nodes xp to points xq: m = 4 (cubic Lagrange) or 2."""
+    n = xp.size
+    j = np.clip(np.searchsorted(xp, xq, side="right") - 1, 0, n - 2)
+    if space == "linear" or n < 4:
+        w = np.clip((xq - xp[j]) / (xp[j + 1] - xp[j]), 0.0, 1.0)
+        return np.stack([j, j + 1], 1), np.stack([1 - w, w], 1)
+    if space != "cubic":
+        raise ValueError("space must be 'cubic' or 'linear'")
+    start = np.clip(j - 1, 0, n - 4)
+    idx = start[:, None] + np.arange(4)[None, :]
+    nodes = xp[idx]
+    w = np.ones_like(nodes)
+    for a in range(4):
+        for b in range(4):
+            if a != b:
+                w[:, a] *= (xq - nodes[:, b]) / (nodes[:, a] - nodes[:, b])
+    return idx, w
 
 
 def _bcast(v, like):
