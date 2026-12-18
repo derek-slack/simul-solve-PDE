@@ -498,7 +498,7 @@ class Network:
         }
 
     # ----------------------------------------------------------------------- residual form (for Gauss-Newton)
-    def residuals(self, x, data=None):
+    def residuals(self, x, data=None, blocks=False):
         """The loss as one residual vector r, with obj_func(x) == sum(r**2). Every entry depends only on the parameters
         and on the states at two adjacent time rows, kk and kk + 1 (see residual_intervals); the Gauss-Newton solver
         uses this to color the Jacobian. Assumes an observation's value at a time depends only on the states then."""
@@ -506,7 +506,7 @@ class Network:
         theta = self._theta_full(theta)
         t, nt = self.t_nodes, self.t_nodes.shape[0]
         Xdot = self.node_rhs(t, X, theta)
-        parts = []
+        parts, labels = [], []
         # physics defects
         if self.method == "Hermite-Simpson":
             tm = 0.5 * (t[1:] + t[:-1])
@@ -524,6 +524,7 @@ class Network:
                 d = d * (1.0 - mask)
             if self.scaling == "integral":
                 d = d / dt * jnp.sqrt(dt * self._space_weights(s))
+            labels.append("physics")
             parts.append(jnp.sqrt(self.p_weight) * d.ravel())
         # boundary
         inputs = self.inputs.at(t)
@@ -540,6 +541,7 @@ class Network:
                                 if d2 != dim:
                                     w = w * self.mesh.grid[d2]["spacing"]
                             r = r * jnp.sqrt(w)
+                        labels.append("boundary")
                         parts.append(jnp.sqrt(self.bc_weight) * r.ravel())
         # initial
         if self.initial_conditions:
@@ -549,6 +551,7 @@ class Network:
                 r = X[s][0] - x0
                 if self.scaling == "integral":
                     r = r * jnp.sqrt(self._space_weights(s))
+                labels.append("initial")
                 parts.append(jnp.sqrt(self.ic_weight) * jnp.ravel(r))
         # data (d_weight multiplies every data term, as in obj_func)
         sw = jnp.sqrt(self.d_weight)
@@ -557,16 +560,24 @@ class Network:
             if self.states[s].options.get("Num DLP", 0) == 0:
                 continue
             pred = mesh.interpolate(s, X[s]) if mesh.has_data_grid(s) else X[s][:self.states[s].options["Num DLP"]]
+            labels.append("data")
             parts.append(sw * jnp.ravel((pred - jnp.asarray(true)) / self.data_sigma.get(s, 1.0)))
         for ob in self.observations:
             tt = ob["t"]
             inp = self.inputs.at(tt)
             pred = ob["fn"](tt, self.states_at(tt, X, Xdot), theta, inp, Ops(self, tt, theta, inp))
+            labels.append("data")
             parts.append(sw * jnp.sqrt(ob["weight"]) * jnp.ravel((pred - ob["data"]) / ob["sigma"]))
         for e in self.scattered:
+            labels.append("data")
             parts.append(sw * jnp.sqrt(e["weight"]) * (self.scattered_values(e, X, Xdot) - e["data"]) / e["sigma"])
-        parts += self._roughness_residuals(X, theta)
-        return jnp.concatenate([jnp.ravel(p) for p in parts])
+        rough = self._roughness_residuals(X, theta)
+        parts += rough
+        labels += ["prior"] * len(rough)
+        r = jnp.concatenate([jnp.ravel(p) for p in parts])
+        if blocks:  # (label, size) of each block, in order: labels physics, boundary, initial, data, prior
+            return r, [(lab, int(np.size(p))) for lab, p in zip(labels, parts)]
+        return r
 
     def residual_intervals(self, data=None):
         """For each entry of residuals(): the time interval kk whose two rows (kk, kk + 1) hold every state it uses."""

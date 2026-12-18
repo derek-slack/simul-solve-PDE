@@ -91,3 +91,23 @@ version that colored only in time took 16 minutes. The changes that took it to a
   chosen by hand during development on seed 0.
 - The roughness prior σ was chosen so that the true initial state costs about 1. In practice it is a hyperparameter,
   just as a network's architecture is.
+
+## Uncertainty from a known noise level (`calibrate_burgers.py`)
+
+With every data σ set to the true noise level, `simul_solve.gauss_newton.diagnostics(net, x)` turns the last
+Gauss–Newton Jacobian into parameter standard deviations, with the uncertainty of every state accounted for, plus a
+misfit check: χ² / (N − dof), where dof is the effective number of data-fitted unknowns. It takes 2–7 s.
+Burgers, 1 % noise:
+
+| grid, physics weight | seeds | λ₁ spread / predicted std | λ₂ spread / predicted std | χ² / (N − dof) | true values within |
+|---|---|---|---|---|---|
+| ×4, 1e6 | 10 | 0.88 | 0.69 | 0.96 | λ₂ biased by ~40 std (grid) |
+| ×4, 1e8 | 10 | 3.3 | 10.4 | 1.24 (up to 2.0) | flagged by χ² |
+| ×4 → ×16, 1e6 | 3 | 0.60 | 1.02 | 0.95 | 1.03 std (λ₂), 0.86 std (λ₁) |
+
+- The error bars cover noise only, not discretization error. On the coarse grid λ₂ is biased by about 40 standard
+  deviations, and only grid refinement removes that bias. On the ×16 grid it is about 0.3 std, and the true values
+  fall within about one predicted std on every seed.
+- Forcing the physics harder than the grid can represent (weight 1e8 on ×4) makes the fit overconfident and
+  biased, and the misfit check flags it with χ² / (N − dof) > 1. The physics weight plays the role of
+  1 / (model-error variance), and the misfit check shows whether it is set consistently.

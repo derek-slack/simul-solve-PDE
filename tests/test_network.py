@@ -413,3 +413,30 @@ def test_space_colored_jacobian_is_exact(left, right):
     Jd = np.asarray(jax.jacfwd(lambda p: net.residuals(p, data))(x))
     assert np.max(np.abs(J - Jd)) < 1e-10 * np.max(np.abs(Jd))
     assert np.isclose(float(jnp.sum(net.residuals(x, data) ** 2)), float(net.obj_func(x, data)), rtol=1e-12)
+
+
+def test_diagnostics_error_bars_are_calibrated():
+    """Over repeated noise draws, the spread of D around its mean matches the predicted standard deviation, and
+    chi2 / (n_data - dof) is near 1."""
+    from simul_solve.forward import ForwardSolver
+    from simul_solve.gauss_newton import diagnostics
+    D_true, sigma = 0.5, 0.02
+    z_s, t_s = np.array([0.08, 0.27, 0.43, 0.61, 0.82, 0.97]), np.linspace(0.02, 0.48, 15)
+    Z, T = np.meshgrid(z_s, t_s)
+    clean = heat_exact(D_true, t_s, z_s).ravel()
+    est, pred, ratios = [], [], []
+    for k in range(12):
+        net = heat_model(n_z=21, n_t=41)
+        noisy = clean + sigma * np.random.default_rng(100 + k).standard_normal(clean.shape)
+        net.add_scattered_data("U", {"t": T.ravel(), "z": Z.ravel()}, noisy, sigma=sigma)
+        net.discretize(scaling="integral")
+        net.p_weight = net.bc_weight = net.ic_weight = 1e8
+        x0 = ForwardSolver(net).initial_guess({"D": 0.3})
+        s = Solver(net, "gauss-newton", {"maxiter": 50, "atol": 1e-12})
+        d = diagnostics(net, s.fit(x0), probes=40)
+        est.append(d["params"]["D"])
+        pred.append(d["std"]["D"])
+        ratios.append(d["chi2_ratio"])
+    spread = np.std(est, ddof=1)
+    assert 0.6 < spread / np.mean(pred) < 1.6, (spread, np.mean(pred))
+    assert 0.6 < np.mean(ratios) < 1.4, ratios

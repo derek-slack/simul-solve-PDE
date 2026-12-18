@@ -158,3 +158,68 @@ def levenberg_marquardt(network, x0, data=None, max_iter=100, tol=1e-10, report=
         if (rel_decrease < tol and rel_step < np.sqrt(tol)) or (time_limit and hist[-1]["time"] > time_limit):
             break
     return x, hist
+
+
+def _spd_solve_many(M, B):
+    """Solve M Y = B for several right-hand sides (columns of B), factoring M once."""
+    try:
+        import pypardiso
+    except ImportError:
+        lu = spla.splu(M.tocsc(), permc_spec="COLAMD")
+        return lu.solve(np.asarray(B))
+    solver = pypardiso.PyPardisoSolver(mtype=2)
+    Y = solver.solve(sps.triu(M, format="csr"), np.asfortranarray(B))
+    solver.free_memory(everything=True)
+    return Y
+
+
+def diagnostics(network, x, data=None, probes=30, seed=0, batch=64):
+    """Uncertainty and goodness of fit at a fitted x, from the Gauss-Newton approximation.
+
+    The loss sum(r**2) is twice a negative log-likelihood when every data sigma is the true noise level (and the
+    physics, boundary, initial and prior terms are read as Gaussian priors), so J^T J approximates the Fisher
+    information and its inverse the covariance of the unknowns. Returned:
+
+    params, std, cov   the physical parameters, their standard deviations and covariance (delta method through the
+                       parameter transforms), with the uncertainty of every state accounted for
+    chi2, n_data       the data misfit sum(((model - data) / sigma)**2) and the number of data
+    dof                effective number of data-fitted unknowns, trace of the data block of the hat matrix
+                       J (J^T J)^-1 J^T (Hutchinson estimate with `probes` random vectors)
+    chi2_ratio         chi2 / (n_data - dof): about 1 for a consistent fit. Well below 1: the states are fitting
+                       noise (physics weight too weak for this sigma). Well above 1: model or discretization
+                       error, or sigma too small.
+    """
+    x = np.asarray(x, dtype=float)
+    jac = SparseJacobian(network, data, batch)
+    J = jac(x)
+    r, blocks = network.residuals(jnp.asarray(x), data, blocks=True)
+    r = np.asarray(r)
+    is_data = np.concatenate([np.full(n, lab == "data") for lab, n in blocks])
+    n_p = jac.n_p
+    A = (J.T @ J).tocsr()
+    rng = np.random.default_rng(seed)
+    Jd = J[is_data]
+    Z = rng.choice([-1.0, 1.0], size=(Jd.shape[0], probes))
+    JdZ = np.asarray(Jd.T @ Z)
+    E = np.zeros((A.shape[0], n_p))
+    E[np.arange(n_p), np.arange(n_p)] = 1.0
+    Y = _spd_solve_many(A, np.hstack([E, JdZ]))
+    cov_z = Y[:n_p, :n_p]
+    cov_z = 0.5 * (cov_z + cov_z.T)
+    dof = float(np.mean(np.sum(JdZ * Y[:, n_p:], axis=0)))
+
+    names = list(network._flat_to_vec(jnp.asarray(x))[1].keys())
+
+    def physical(zp):
+        xx = jnp.concatenate([zp, jnp.asarray(x[n_p:])])
+        th = network._flat_to_vec(xx)[1]
+        return jnp.stack([jnp.asarray(th[k], dtype=float) for k in names])
+
+    zp = jnp.asarray(x[:n_p])
+    G = np.asarray(jax.jacfwd(physical)(zp))
+    cov = G @ cov_z @ G.T
+    chi2 = float(np.sum(r[is_data] ** 2)) / float(network.d_weight)
+    n_data = int(is_data.sum())
+    return {"params": dict(zip(names, np.asarray(physical(zp)).tolist())),
+            "std": dict(zip(names, np.sqrt(np.diag(cov)).tolist())), "cov": cov.tolist(), "names": names,
+            "chi2": chi2, "n_data": n_data, "dof": dof, "chi2_ratio": chi2 / max(n_data - dof, 1e-12)}
