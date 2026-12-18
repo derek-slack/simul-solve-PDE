@@ -540,3 +540,65 @@ def test_spd_solver_reuses_analysis_and_matches_direct_solve():
     if lin.solver is not None:
         assert lin.analyses == 2
     lin.close()
+
+
+# ------------------------------------------------------------------------------- evidence for the prior strength
+def evidence_problem(seed=0):
+    net = Network()
+    net.create_states(["U"], [["t", "z"]], [[[0.0, 0.5], [0.0, 1.0]]], [{"Num PLP": 11, "Num DLP": 0}],
+                      [[{"Num PLP": 11}, {"Num PLP": 21}]])
+    net.create_parameters(["D"], transforms={"D": "log"})
+    net.set_grid()
+    U, P = net.states["U"], net.parameters
+    net.set_physics_equation("U", lambda: P["D"] * U.derivative["zz"])
+    net.set_boundary_condition("U", "z", Dirichlet(0.0))
+    rng = np.random.default_rng(seed)
+    tq, zq = rng.uniform(0.05, 0.5, 60), rng.uniform(0, 1, 60)
+    uq = np.exp(-0.3 * np.pi ** 2 * tq) * np.sin(np.pi * zq) + 0.01 * rng.standard_normal(60)
+    net.add_scattered_data("U", {"t": tq, "z": zq}, uq, sigma=0.01)
+    net.set_initial_roughness("U", 1.0)
+    net.discretize(scaling="integral")
+    net.p_weight, net.bc_weight = 1e4, 1e6
+    x0 = net._vec_to_flat({"U": np.tile(np.sin(np.pi * np.asarray(net.coords["z"])), (11, 1))}, {"D": 0.2})
+    return net, x0
+
+
+def test_evidence_fixed_point_maximizes_laplace_evidence():
+    """MacKay's fixed point for the prior strength lands on the maximum of the Laplace evidence, computed here
+    directly with dense log-determinants over a grid of sigma."""
+    from simul_solve.gauss_newton import Session
+    net, x0 = evidence_problem()
+    ses = Session(net)
+    x, _ = ses.fit(x0)
+    x, hist = ses.tune_roughness(x, iterations=30, exact=True, tol=1e-4, verbose=False)
+    sigma_fp = hist[-1]["states"]["U"]["sigma_new"]
+    rank = ses.prior_rank(x, "U")
+    assert 19 <= rank <= 21  # computed numerically: the boundary stencils decide the null space
+
+    def log_evidence(sigma, xs):
+        xs, _ = ses.fit(xs, roughness={"U": sigma})
+        r = np.asarray(net.residuals(xs, roughness={"U": jnp.asarray(sigma)}))
+        J = np.asarray(jax.jacfwd(lambda y: net.residuals(y, roughness={"U": jnp.asarray(sigma)}))(xs))
+        return -0.5 * r @ r - 0.5 * np.linalg.slogdet(J.T @ J)[1] - rank * np.log(sigma), xs
+
+    grid = sigma_fp * np.exp(np.linspace(-1.0, 1.0, 21))
+    vals, xs = [], x
+    for sg in grid:
+        v, xs = log_evidence(sg, xs)
+        vals.append(v)
+    best = grid[int(np.argmax(vals))]
+    assert abs(np.log(best / sigma_fp)) < 0.11, (sigma_fp, best, vals)
+    ses.close()
+
+
+def test_session_reuses_compiled_functions():
+    from simul_solve.gauss_newton import Session
+    net, x0 = evidence_problem()
+    ses = Session(net)
+    x, _ = ses.fit(x0)
+    sizes = []
+    for sg in (0.5, 2.0, 7.0):
+        x, _ = ses.fit(x, roughness={"U": sg})
+        sizes.append(ses.jac._f._cache_size() if hasattr(ses.jac._f, "_cache_size") else 1)
+    assert sizes[0] == sizes[-1], sizes  # new prior strengths: no new compilation
+    ses.close()

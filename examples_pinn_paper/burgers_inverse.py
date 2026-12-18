@@ -89,7 +89,7 @@ def estimate_ic(D, x_nodes, t_max=0.02):
 
 def run_colloc(D, noise, factors=(4,), weights=(1e6,), max_iter=50, rough_sigma=10.0, solver="gauss-newton",
                precond=None, lbfgs_iter=20000, stage_time=None, init="forward", al_rounds=0, stage_tol=1e-6,
-               adapt=(), adapt_share=0.5, profile=False):
+               adapt=(), adapt_share=0.5, profile=False, tune_prior=False):
     """Continuation: solve on the first grid from the data interpolated onto it, then each later stage (a finer grid
     and/or a larger physics weight) from the previous solution interpolated onto its grid.
 
@@ -99,6 +99,8 @@ def run_colloc(D, noise, factors=(4,), weights=(1e6,), max_iter=50, rough_sigma=
     and consistent with the discretized equations; 'data' starts from the scattered data interpolated onto the grid.
     adapt: node counts of stretched grids solved after the uniform ones, each placed by equidistribute() from the
     previous solution (adapt_share: the fraction of nodes that follow the gradient).
+    tune_prior: after the last grid, choose the roughness prior strength by maximizing the Laplace evidence
+    (gauss_newton.Session.tune_roughness), refitting with warm starts on the same mesh.
     al_rounds > 0: after the last grid has converged, that many augmented-Lagrangian rounds on it
     (Network.update_multipliers, then minimize again), which enforce the discretized physics exactly so the states
     cannot follow the noise. precond 'diag' rescales the unknowns for L-BFGS by the square roots of the diagonal of J^T J at
@@ -184,6 +186,24 @@ def run_colloc(D, noise, factors=(4,), weights=(1e6,), max_iter=50, rough_sigma=
         print(f"  grid x{f} ({X['U'].shape[1]} nodes), p_weight {weight:.0e}: {h[-1]['iter']} it, total {hist[-1]['time']:.1f} s, "
               f"lambda1 {hist[-1]['lambda1']:.6f} ({hist[-1]['e1']:.3f}%), lambda2 {hist[-1]['lambda2']:.7f} "
               f"({hist[-1]['e2']:.3f}%)", flush=True)
+    if tune_prior:
+        from simul_solve.gauss_newton import Session
+        t_tune = time.time()
+        print(f"  prior strength by evidence (start sigma {rough_sigma:g}): field error {field_error(x):.3e}",
+              flush=True)
+        ses = Session(net)
+        x, th_hist = ses.tune_roughness(np.asarray(x), report=report, verbose=True)
+        ses.close()
+        last = th_hist[-1]
+        t_off = hist[-1]["time"] + time.time() - t_tune
+        hist.append(dict(last, time=t_off, iter=hist[-1]["iter"] + sum(r["refit_iterations"] for r in th_hist),
+                         nx_factor="evidence", p_weight=weights[-1]))
+        X, th = net._flat_to_vec(jnp.asarray(x))
+        prev = (np.asarray(net.coords["x"]), np.asarray(X["U"]), {k: float(v) for k, v in th.items()})
+        sig = {k: round(v["sigma_new"], 4) for k, v in last["states"].items()}
+        print(f"  evidence: sigma {sig} after {len(th_hist)} steps, {time.time() - t_tune:.1f} s, "
+              f"lambda1 {last['lambda1']:.6f} ({last['e1']:.3f}%), lambda2 {last['lambda2']:.7f} ({last['e2']:.3f}%), "
+              f"field error {field_error(x):.3e}", flush=True)
     np.save(os.path.join(HERE, "results", f"burgers_colloc_U_noise{noise:g}.npy"), prev[1])
     U_grid = np.stack([CubicSpline(prev[0], row)(D["x"]) for row in prev[1]])
     u_err = np.linalg.norm(U_grid - D["U"]) / np.linalg.norm(D["U"])
@@ -248,6 +268,8 @@ def main():
                     "the uniform --factors grids, e.g. 257 or 257,513")
     ap.add_argument("--adapt-share", type=float, default=0.5,
                     help="collocation: fraction of adapted-grid nodes that follow the gradient")
+    ap.add_argument("--tune-prior", action="store_true",
+                    help="collocation: choose the initial-state prior strength by maximizing the evidence")
     ap.add_argument("--profile", action="store_true",
                     help="collocation, Gauss-Newton: print where each stage's time goes")
     ap.add_argument("--al-rounds", type=int, default=0,
@@ -271,14 +293,14 @@ def main():
                                         lbfgs_iter=a.lbfgs_iter, stage_time=a.stage_time, init=a.init,
                                         al_rounds=a.al_rounds, stage_tol=a.stage_tol,
                                         adapt=[int(n) for n in a.adapt.split(",") if n], adapt_share=a.adapt_share,
-                                        profile=a.profile)
+                                        profile=a.profile, tune_prior=a.tune_prior)
     else:
         hist, u_err, terms = run_pinn(D, a.seed, a.max_iter, time_limit=a.time_limit)
     print(f"  total {time.time() - t0:.1f} s, relative L2 error of u on the 256 x 100 grid {u_err:.3e}")
     os.makedirs(a.out, exist_ok=True)
     tag = f"_f{a.factors.replace(',', '-')}" + (f"_w{a.weights.replace(',', '-')}" if a.weights else "") \
         + (f"_lbfgs-{a.precond}" if a.solver == "lbfgs" else "") + ("_init-data" if a.init == "data" else "") + (f"_al{a.al_rounds}" if a.al_rounds else "") \
-        + (f"_adapt{a.adapt.replace(',', '-')}" if a.adapt else "") \
+        + (f"_adapt{a.adapt.replace(',', '-')}" if a.adapt else "") + ("_evidence" if a.tune_prior else "") \
         if a.method == "colloc" else ""
     with open(os.path.join(a.out, f"burgers_{a.method}_noise{a.noise:g}_seed{a.seed}{tag}.json"), "w") as f:
         json.dump(dict(problem="burgers_inverse", method=a.method, noise=a.noise, seed=a.seed, u_rel_l2=u_err, args=vars(a),

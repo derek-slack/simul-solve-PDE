@@ -197,12 +197,15 @@ class Network:
         the fit is free to put noise there; a neural network avoids this through the smoothness it has built in."""
         self.roughness[state] = float(sigma)
 
-    def _roughness_residuals(self, X, theta):
+    def _roughness_residuals(self, X, theta, sigmas=None):
+        """sigmas: {state: sigma} overriding the stored prior strengths (they may be traced arrays, so changing them
+        needs no recompilation)."""
         t0 = self.t_nodes[:1]
         inputs = self.inputs.at(t0)
         ops = Ops(self, t0, theta, inputs)
         out = []
         for s, sigma in self.roughness.items():
+            sigma = sigmas[s] if sigmas is not None and s in sigmas else sigma
             for dim in list(self.states[s].axes_map)[1:]:
                 d2 = ops.d(X[s][:1], dim + dim, like=s)[0]
                 if self.scaling == "integral":
@@ -548,10 +551,11 @@ class Network:
         }
 
     # ----------------------------------------------------------------------- residual form (for Gauss-Newton)
-    def residuals(self, x, data=None, blocks=False):
+    def residuals(self, x, data=None, blocks=False, roughness=None):
         """The loss as one residual vector r, with obj_func(x) == sum(r**2). Every entry depends only on the parameters
         and on the states at two adjacent time rows, kk and kk + 1 (see residual_intervals); the Gauss-Newton solver
-        uses this to color the Jacobian. Assumes an observation's value at a time depends only on the states then."""
+        uses this to color the Jacobian. Assumes an observation's value at a time depends only on the states then.
+        roughness: {state: sigma} overriding set_initial_roughness, as an argument (see gauss_newton.Session)."""
         X, theta = self._flat_to_vec(x)
         theta = self._theta_full(theta)
         t, nt = self.t_nodes, self.t_nodes.shape[0]
@@ -623,7 +627,7 @@ class Network:
         for e in self.scattered:
             labels.append("data")
             parts.append(sw * jnp.sqrt(e["weight"]) * (self.scattered_values(e, X, Xdot) - e["data"]) / e["sigma"])
-        rough = self._roughness_residuals(X, theta)
+        rough = self._roughness_residuals(X, theta, roughness)
         parts += rough
         labels += ["prior"] * len(rough)
         r = jnp.concatenate([jnp.ravel(p) for p in parts])

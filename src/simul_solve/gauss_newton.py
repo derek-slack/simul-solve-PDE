@@ -64,8 +64,11 @@ class SPDSolver:
         self.analyses = 0
 
     def solve(self, M, b):
+        """b may be a vector or a matrix of right-hand sides (columns)."""
         M, b = M.astype(np.float64), np.asarray(b, dtype=np.float64)
         if self.solver is None:
+            if b.ndim == 2:
+                return spla.splu(M.tocsc(), permc_spec="COLAMD").solve(b)
             return spla.spsolve(M.tocsc(), b, permc_spec="COLAMD")
         U = sps.triu(M, format="csr")
         U.sort_indices()
@@ -79,7 +82,7 @@ class SPDSolver:
             self.key = key
             self.analyses += 1
         s.set_phase(23)
-        return s._call_pardiso(U, np.ascontiguousarray(b))
+        return s._call_pardiso(U, np.asfortranarray(b) if b.ndim == 2 else np.ascontiguousarray(b))
 
     def close(self):
         if self.solver is not None:
@@ -88,7 +91,10 @@ class SPDSolver:
 
 class SparseJacobian:
     def __init__(self, network, data=None, batch=64, space_coloring=True):
+        """The residual and JVP functions are compiled with the roughness prior strengths as an argument
+        (self.hyper, {state: sigma}; None: the network's stored values), so changing them reuses the compiled code."""
         self.net, self.data, self.batch = network, data, batch
+        self.hyper = None
         self.kk = network.residual_intervals(data)
         anchors = network.residual_space_anchors(data) if space_coloring else None
         self.anchor, self.period = anchors if anchors is not None else (None, None)
@@ -107,11 +113,23 @@ class SparseJacobian:
             off += st.n_points
         self.n = off
         self.rows_for = {a: np.where(self.kk % 2 == a, self.kk, self.kk + 1) for a in (0, 1)}
-        f = lambda x: network.residuals(x, data)
+        fh = lambda x, h: network.residuals(x, data, roughness=h)
         self.timing = {k: 0.0 for k in ("jac: tangents (host)", "jac: JVPs (device)", "jac: unpack (host)",
                                          "jac: sparse build (host)")}
-        self.f = jax.jit(f)
-        self.jvps = jax.jit(jax.vmap(lambda x, v: jax.jvp(f, (x,), (v,))[1], in_axes=(None, 0)))
+        self._f = jax.jit(fh)
+        self._jvps = jax.jit(jax.vmap(lambda x, v, h: jax.jvp(lambda y: fh(y, h), (x,), (v,))[1],
+                                      in_axes=(None, 0, None)))
+
+    def f(self, x):
+        return self._f(jnp.asarray(x), self._hyper())
+
+    def jvps(self, x, V):
+        return self._jvps(x, V, self._hyper())
+
+    def _hyper(self):
+        if self.hyper is None:
+            return None
+        return {k: jnp.asarray(v, dtype=float) for k, v in self.hyper.items()}
 
     def _group_tangents(self, groups):
         V = np.zeros((len(groups), self.n))
@@ -177,26 +195,32 @@ class SparseJacobian:
 
 
 def levenberg_marquardt(network, x0, data=None, max_iter=100, tol=1e-10, report=None, verbose=False, batch=64,
-                        time_limit=None, space_coloring=True, profile=False):
+                        time_limit=None, space_coloring=True, profile=False, jac=None, lin=None, mu0=1e-3):
     """Minimize sum(r**2). Stops when the relative decrease of the loss and the relative step are both below tol, or
     after max_iter Jacobians. report(x) -> dict is recorded with wall time after each accepted step.
     profile: time each part of the iteration (setup, residuals, Jacobian pieces, normal equations, linear solves,
     report) and print the split at the end; it is also returned in the last history entry under 'timing'.
+    jac, lin, mu0: a SparseJacobian, an SPDSolver and a starting damping to reuse from an earlier call (see Session);
+    by default new ones are made. The last history entry holds the final damping under 'mu'.
     Returns (x, history)."""
     t_setup = time.perf_counter()
-    jac = SparseJacobian(network, data, batch, space_coloring)
+    own_jac, own_lin = jac is None, lin is None
+    jac = SparseJacobian(network, data, batch, space_coloring) if own_jac else jac
     T = jac.timing
+    for k in T:
+        T[k] = 0.0
     T.update({"setup (coloring, first residual + compile)": 0.0, "residuals": 0.0, "normal equations (J^T J, host)": 0.0,
               "linear solves (PARDISO, host)": 0.0, "report": 0.0})
     n_solves, n_res = 0, 0
-    lin = SPDSolver()
+    lin = SPDSolver() if own_lin else lin
+    J = None
     t0 = time.time()
     x = np.asarray(x0, dtype=float)
     r = np.asarray(jac.f(x))
     T["setup (coloring, first residual + compile)"] += time.perf_counter() - t_setup
     cost = float(r @ r)
     hist = [dict(iter=0, time=0.0, loss=cost, **(report(x) if report else {}))]
-    mu, nu = 1e-3, 2.0
+    mu, nu = mu0, 2.0
     for it in range(1, max_iter + 1):
         J = jac(x)
         tt = time.perf_counter()
@@ -237,11 +261,13 @@ def levenberg_marquardt(network, x0, data=None, max_iter=100, tol=1e-10, report=
                   flush=True)
         if (rel_decrease < tol and rel_step < np.sqrt(tol)) or (time_limit and hist[-1]["time"] > time_limit):
             break
-    lin.close()
+    if own_lin:
+        lin.close()
+    hist[-1]["mu"] = mu
     total = time.time() - t0 + T["setup (coloring, first residual + compile)"]
     timing = dict(T, total=total, iterations=hist[-1]["iter"], linear_solves=n_solves, residual_evals=n_res,
                   pardiso_analyses=lin.analyses,
-                  unknowns=int(jac.n), jacobian_nnz=int(J.nnz) if hist[-1]["iter"] else 0)
+                  unknowns=int(jac.n), jacobian_nnz=int(J.nnz) if J is not None else 0)
     hist[-1]["timing"] = timing
     if profile:
         known = sum(v for k, v in T.items())
@@ -319,3 +345,129 @@ def diagnostics(network, x, data=None, probes=30, seed=0, batch=64):
     return {"params": dict(zip(names, np.asarray(physical(zp)).tolist())),
             "std": dict(zip(names, np.sqrt(np.diag(cov)).tolist())), "cov": cov.tolist(), "names": names,
             "chi2": chi2, "n_data": n_data, "dof": dof, "chi2_ratio": chi2 / max(n_data - dof, 1e-12)}
+
+
+# ---------------------------------------------------------------------------------------------- sessions
+class Session:
+    """Repeated Gauss-Newton fits on one mesh, sharing everything that does not change between them: the compiled
+    residual and JVP functions (the roughness prior strengths are arguments, not constants), the Jacobian coloring,
+    PARDISO's analysis of the sparsity pattern, and the damping and solution of the last fit (warm starts).
+    Use it for hyperparameter searches; build a new one when the mesh changes."""
+
+    def __init__(self, network, data=None, batch=64):
+        self.net, self.data = network, data
+        self.jac = SparseJacobian(network, data, batch)
+        self.lin = SPDSolver()
+        self.mu = 1e-3
+        self.hyper = {s: float(v) for s, v in network.roughness.items()}
+        self.jac.hyper = dict(self.hyper)
+        self._rank = {}
+
+    def fit(self, x0, roughness=None, max_iter=50, tol=1e-10, report=None, profile=False):
+        if roughness:
+            self.hyper.update({s: float(v) for s, v in roughness.items()})
+            self.jac.hyper = dict(self.hyper)
+        x, h = levenberg_marquardt(self.net, x0, self.data, max_iter=max_iter, tol=tol, report=report,
+                                   profile=profile, jac=self.jac, lin=self.lin, mu0=self.mu)
+        self.mu = float(np.clip(h[-1]["mu"], 1e-10, 1e3))
+        return x, h
+
+    def close(self):
+        self.lin.close()
+
+    # ------------------------------------------------------------------ pieces of the evidence
+    def prior_rows(self, x):
+        """{state: index array} of the roughness-prior residuals, and the residual vector at x."""
+        r, blocks = self.net.residuals(jnp.asarray(x), self.data, blocks=True,
+                                       roughness={k: jnp.asarray(v) for k, v in self.hyper.items()})
+        rows, off, k = {}, 0, 0
+        states = list(self.net.roughness)
+        for lab, n in blocks:
+            if lab == "prior":
+                rows[k] = np.arange(off, off + n)
+                k += 1
+            off += n
+        per_state, k = {}, 0
+        for s in states:
+            n_dims = len(self.net.states[s].axes_map) - 1
+            per_state[s] = np.concatenate([rows[k + d] for d in range(n_dims)])
+            k += n_dims
+        return per_state, np.asarray(r)
+
+    def hat_trace(self, x, rows, probes=30, seed=0, exact=False):
+        """tr(J_R (J^T J)^-1 J_R^T) for the residual rows R: how much those residuals are absorbed by the fit.
+        Hutchinson estimate with `probes` random sign vectors, or exact (dense solve; small problems only)."""
+        J = self.jac(np.asarray(x))
+        A = (J.T @ J).tocsr()
+        JR = J[rows]
+        if exact:
+            B = JR.T.toarray()
+            Y = self.lin.solve(A, B)
+            return float(np.sum(B * Y))
+        Z = np.random.default_rng(seed).choice([-1.0, 1.0], size=(len(rows), probes))
+        B = np.asarray(JR.T @ Z)
+        Y = self.lin.solve(A, B)
+        return float(np.mean(np.sum(B * Y, axis=0)))
+
+    def prior_rank(self, x, state):
+        """Rank of the roughness operator of a state (its null space: what the prior leaves free, e.g. straight
+        lines for a second-derivative prior with extrapolated ends). Computed once per state."""
+        if state not in self._rank:
+            X, theta = self.net._flat_to_vec(jnp.asarray(x))
+            theta = self.net._theta_full(theta)
+
+            def rough(u0):
+                XX = dict(X)
+                XX[state] = X[state].at[0].set(u0)
+                own = [k for k in self.net.roughness].index(state)
+                n_dims = len(self.net.states[state].axes_map) - 1
+                parts = self.net._roughness_residuals(XX, theta, {state: 1.0})
+                start = sum(len(self.net.states[k].axes_map) - 1 for k in list(self.net.roughness)[:own])
+                return jnp.concatenate([jnp.ravel(v) for v in parts[start:start + n_dims]])
+
+            M = np.asarray(jax.jacfwd(rough)(X[state][0]))
+            M = M.reshape(M.shape[0], -1)
+            self._rank[state] = int(np.linalg.matrix_rank(M))
+        return self._rank[state]
+
+    # ------------------------------------------------------------------ evidence-based prior strength
+    def tune_roughness(self, x, iterations=10, probes=30, tol=0.02, refit_iter=30, report=None, verbose=True,
+                       exact=False, max_factor=4.0):
+        """Choose each roughness prior strength by maximizing the Laplace evidence (type-II maximum likelihood),
+        warm-starting each refit from the last.
+
+        With the prior's residuals rho / sigma (rho: the curvature, integrated as in the loss), the evidence is
+        stationary in alpha = 1 / sigma^2 when  sigma^2 = |rho|^2 / (rank - gamma),  where rank is the rank of the
+        prior operator and gamma = tr(J_R (J^T J)^-1 J_R^T) counts the prior directions the data and physics
+        already determine (MacKay's fixed point). Each iteration updates sigma from the current fit and refits.
+        No log-determinants are needed, only a trace (Hutchinson, or exact for small problems). Each step changes
+        sigma by at most max_factor. Start from a converged fit: from a poor one (e.g. physics parameters far off)
+        the update can run away.
+        Returns (x, history of dicts: sigma per state, gamma, rank, iterations and time of each refit)."""
+        hist = []
+        t0 = time.time()
+        for it in range(iterations):
+            rows, r = self.prior_rows(x)
+            new, info = {}, {}
+            for s, idx in rows.items():
+                sigma = self.hyper[s]
+                rho2 = float(np.sum((r[idx] * sigma) ** 2))
+                gamma = self.hat_trace(x, idx, probes=probes, seed=it, exact=exact)
+                rank = self.prior_rank(x, s)
+                free = max(rank - gamma, 1e-3 * rank)
+                new[s] = float(np.clip(np.sqrt(rho2 / free), sigma / max_factor, sigma * max_factor))
+                info[s] = dict(sigma=sigma, sigma_new=new[s], gamma=gamma, rank=rank, curvature2=rho2)
+            change = max(abs(np.log(new[s] / self.hyper[s])) for s in new)
+            x, h = self.fit(x, roughness=new, max_iter=refit_iter, report=report)
+            rec = {k: v for k, v in h[-1].items() if k not in ("timing", "iter", "time")}
+            rec.update(iter=it + 1, time=time.time() - t0, refit_iterations=h[-1]["iter"], change=change,
+                       states=info)
+            hist.append(rec)
+            if verbose:
+                for s, d in info.items():
+                    print(f"    evidence step {it + 1}: {s} sigma {d['sigma']:.4g} -> {d['sigma_new']:.4g} "
+                          f"(gamma {d['gamma']:.1f} of rank {d['rank']}), refit {h[-1]['iter']} it, "
+                          f"{rec['time']:.1f} s", flush=True)
+            if change < tol:
+                break
+        return x, hist
