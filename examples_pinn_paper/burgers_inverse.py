@@ -26,7 +26,7 @@ import time
 
 import jax
 
-jax.config.update("jax_enable_x64", True)
+jax.config.update("jax_enable_x64", os.environ.get("X64", "1") == "1")  # X64=0: float32 (fast on most GPUs)
 import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
 import scipy.io  # noqa: E402
@@ -74,9 +74,14 @@ def build_colloc(D, noise, nx_factor, rough_sigma):
     return net
 
 
-def run_colloc(D, noise, factors=(4,), weights=(1e6,), max_iter=50, rough_sigma=10.0):
+def run_colloc(D, noise, factors=(4,), weights=(1e6,), max_iter=50, rough_sigma=10.0, solver="gauss-newton",
+               precond=None, lbfgs_iter=20000, stage_time=None):
     """Continuation: solve on the first grid from the data interpolated onto it, then each later stage (a finer grid
-    and/or a larger physics weight) from the previous solution interpolated onto its grid."""
+    and/or a larger physics weight) from the previous solution interpolated onto its grid.
+
+    solver 'gauss-newton' (sparse Levenberg-Marquardt) or 'lbfgs' (everything is loss and gradient evaluations: the
+    GPU-friendly path). precond 'diag' rescales the unknowns for L-BFGS by the square roots of the diagonal of J^T J at
+    the start of each stage (column norms of the Jacobian: computable with the same colored JVPs on a GPU)."""
     hist, t_off, it_off, prev = [], 0.0, 0, None
     for f, weight in zip(factors, weights):
         t_build = time.time()
@@ -93,7 +98,23 @@ def run_colloc(D, noise, factors=(4,), weights=(1e6,), max_iter=50, rough_sigma=
             U0 = np.stack([np.interp(net.coords["x"], xp, row) for row in Up])
         x = net._vec_to_flat({"U": U0}, th0)
         report = lambda p: errors(*[net._flat_to_vec(p)[1][k] for k in ("l1", "l2")])
-        x, h = levenberg_marquardt(net, x, max_iter=max_iter, tol=1e-10, report=report, verbose=False, batch=32)
+        if solver == "gauss-newton":
+            x, h = levenberg_marquardt(net, x, max_iter=max_iter, tol=1e-10, report=report, verbose=False, batch=32)
+        else:
+            scale = np.ones(np.size(x))
+            if precond == "diag":
+                from simul_solve.gauss_newton import SparseJacobian
+                J = SparseJacobian(net, batch=32)(np.asarray(x))
+                col = np.sqrt(np.asarray(J.multiply(J).sum(axis=0)).ravel())
+                scale = 1.0 / np.maximum(col, 1e-8 * col.max())
+            sc = jnp.asarray(scale)
+            fun = jax.jit(lambda z: net.obj_func(z * sc))
+            z, h = lbfgs_history(fun, jnp.asarray(x) / sc, lbfgs_iter, 500, lambda z: report(z * sc), tol=1e-10,
+                                 time_limit=stage_time, memory=20)
+            x = z * sc
+            print(f"    stage x{f}: {h[-1]['iter']} L-BFGS it in {h[-1]['time']:.0f} s "
+                  f"({1e3 * h[-1]['time'] / max(h[-1]['iter'], 1):.1f} ms/it), "
+                  f"lambda2 err {h[-1]['e2']:.3f}%", flush=True)
         t_off += time.time() - t_build - h[-1]["time"]  # count the setup too
         for r in h[(1 if hist else 0):]:
             hist.append(dict(r, time=r["time"] + t_off, iter=r["iter"] + it_off, nx_factor=f, p_weight=weight))
@@ -159,6 +180,10 @@ def main():
     ap.add_argument("--weights", default=None, help="collocation: physics weight per stage (default 1e6 each)")
     ap.add_argument("--rough-sigma", type=float, default=10.0, help="collocation: initial-roughness prior, typical curvature (0: none)")
     ap.add_argument("--gn-iter", type=int, default=50, help="collocation: Gauss-Newton iterations per stage")
+    ap.add_argument("--solver", choices=["gauss-newton", "lbfgs"], default="gauss-newton")
+    ap.add_argument("--precond", choices=["none", "diag"], default="none", help="collocation L-BFGS: rescaling")
+    ap.add_argument("--lbfgs-iter", type=int, default=20000, help="collocation L-BFGS: iterations per stage")
+    ap.add_argument("--stage-time", type=float, default=None, help="collocation L-BFGS: seconds per stage")
     ap.add_argument("--out", default=os.path.join(HERE, "results"))
     a = ap.parse_args()
     D = load_data(a.noise, a.seed)
@@ -168,14 +193,15 @@ def main():
         os.makedirs(a.out, exist_ok=True)
         factors = [int(f) for f in a.factors.split(",")]
         weights = [float(w) for w in a.weights.split(",")] if a.weights else [1e6] * len(factors)
-        hist, u_err, terms = run_colloc(D, a.noise, factors, weights, a.gn_iter,
-                                        rough_sigma=a.rough_sigma)
+        hist, u_err, terms = run_colloc(D, a.noise, factors, weights, a.gn_iter, rough_sigma=a.rough_sigma,
+                                        solver=a.solver, precond=None if a.precond == "none" else a.precond,
+                                        lbfgs_iter=a.lbfgs_iter, stage_time=a.stage_time)
     else:
         hist, u_err, terms = run_pinn(D, a.seed, a.max_iter, time_limit=a.time_limit)
     print(f"  total {time.time() - t0:.1f} s, relative L2 error of u on the 256 x 100 grid {u_err:.3e}")
     os.makedirs(a.out, exist_ok=True)
     tag = f"_f{a.factors.replace(',', '-')}" + (f"_w{a.weights.replace(',', '-')}" if a.weights else "") \
-        if a.method == "colloc" else ""
+        + (f"_lbfgs-{a.precond}" if a.solver == "lbfgs" else "") if a.method == "colloc" else ""
     with open(os.path.join(a.out, f"burgers_{a.method}_noise{a.noise:g}_seed{a.seed}{tag}.json"), "w") as f:
         json.dump(dict(problem="burgers_inverse", method=a.method, noise=a.noise, seed=a.seed, u_rel_l2=u_err, args=vars(a),
                        loss_terms=terms, history=hist), f, indent=1)
