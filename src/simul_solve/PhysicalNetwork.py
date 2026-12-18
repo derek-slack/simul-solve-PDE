@@ -65,17 +65,32 @@ class Ops:
         self.net, self.t, self.theta, self.inputs = network, t, theta, inputs
 
     def d(self, array, dims, like=None, bc=None):
+        """On a stretched dimension x = g(xi), xi uniform with spacing h, the same central stencils act on xi and the
+        chain rule maps them back: u_x = u_xi / J, u_xx = (u_xixi - (J2 / J) u_xi) / J^2, with J = dx/dxi and
+        J2 = d2x/dxi2 taken with the same stencils from the node coordinates (so u = x is differentiated exactly).
+        A Neumann value du/dx = g becomes du/dxi = J g at that end. Second-order accurate for a smooth g."""
         state = self.net._state_for(dims, like)
         bc = bc or {}
         out = array
         for dim, order in Counter(dims).items():
             axis = state.axes_map[dim]
             left, right = as_pair(bc[dim]) if dim in bc else state.bc[dim]
-            h = self.net.mesh.grid[dim]["spacing"]
+            g = self.net.mesh.grid[dim]
             a = jnp.moveaxis(out, axis, -1)
-            lg = left.ghost(a, "left", h, self.t, self.theta, self.inputs)
-            rg = right.ghost(a, "right", h, self.t, self.theta, self.inputs)
-            out = jnp.moveaxis(central_difference(a, order, h, lg, rg), -1, axis)
+            if g["uniform"]:
+                h = g["spacing"]
+                lg = left.ghost(a, "left", h, self.t, self.theta, self.inputs)
+                rg = right.ghost(a, "right", h, self.t, self.theta, self.inputs)
+                res = central_difference(a, order, h, lg, rg)
+            else:
+                if isinstance(left, Periodic) or isinstance(right, Periodic):
+                    raise NotImplementedError("periodic conditions on a stretched dimension")
+                h, J, J2 = g["xi_spacing"], g["J"], g["J2"]
+                lg = left.ghost(a, "left", h * J[0], self.t, self.theta, self.inputs)
+                rg = right.ghost(a, "right", h * J[-1], self.t, self.theta, self.inputs)
+                d1 = central_difference(a, 1, h, lg, rg)
+                res = d1 / J if order == 1 else (central_difference(a, 2, h, lg, rg) - J2 / J * d1) / J ** 2
+            out = jnp.moveaxis(res, -1, axis)
         return out
 
 
@@ -288,9 +303,14 @@ class Network:
         return total
 
     # --------------------------------------------------------------------------------------------- grid
-    def set_grid(self):
-        """Shorthand for a regular Mesh built from this network."""
-        Mesh({"spacing": "Regular"}).build_from_network(self)
+    def set_grid(self, coords=None):
+        """Build the mesh: regular, or with the physics node coordinates of some dimensions given, e.g.
+        coords={'x': nodes}. A spatial dimension may be non-uniform (a stretched grid, see Ops.d): its nodes must be a
+        smooth function of a uniform index, as from equidistribute()."""
+        if coords:
+            Mesh({"spacing": "Custom"}).build_from_network(self, custom_spacing_physics=coords)
+        else:
+            Mesh({"spacing": "Regular"}).build_from_network(self)
 
     def _create_derivative_operators(self):
         """Kept for existing scripts: derivatives are now taken from the boundary conditions when evaluated."""
@@ -722,6 +742,55 @@ class Network:
         return jnp.concatenate(parts)
 
 
+def equidistribute(x, u, n, share=0.5, max_ratio=1.2, iterations=8):
+    """Node coordinates for a stretched grid that follows the steep parts of u: n nodes on [x[0], x[-1]] placed so
+    every cell holds the same integral of the monitor M = sqrt(1 + (alpha u_x)^2), where u_x is taken over all rows
+    of u (shape (rows, len(x)), e.g. every time) by its largest magnitude. alpha is chosen so that about `share` of
+    the nodes follow the gradient and the rest stay spread evenly. The monitor is smoothed over neighbouring cells
+    of the new grid ([1, 2, 1] / 4 passes, de Boor iteration), with as many passes as it takes to keep neighbouring
+    cells within max_ratio of each other: the map stays smooth and the scheme second order, and the grid clusters as
+    far as that smoothness allows. Nothing needs tuning. Returns the coordinates and the largest ratio of
+    neighbouring cell sizes."""
+    x = np.asarray(x, float)
+    u = np.atleast_2d(np.asarray(u, float))
+    ux = np.max(np.abs(np.gradient(u, x, axis=1)), axis=0)
+
+    def monitor(alpha):
+        return np.sqrt(1 + (alpha * ux) ** 2)
+
+    lo, hi = 0.0, 1.0
+    while np.trapezoid(monitor(hi), x) / (x[-1] - x[0]) < 1 / (1 - share):
+        hi *= 2
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if np.trapezoid(monitor(mid), x) / (x[-1] - x[0]) < 1 / (1 - share):
+            lo = mid
+        else:
+            hi = mid
+    M = monitor(hi)
+    cumM = np.concatenate([[0.0], np.cumsum(0.5 * (M[1:] + M[:-1]) * np.diff(x))])
+
+    def build(passes):
+        nodes = np.linspace(x[0], x[-1], n)
+        for _ in range(iterations):
+            Mc = np.diff(np.interp(nodes, x, cumM)) / np.diff(nodes)  # monitor averaged over each cell
+            for _ in range(passes):
+                Mp = np.concatenate([Mc[:1], Mc, Mc[-1:]])
+                Mc = 0.25 * Mp[:-2] + 0.5 * Mp[1:-1] + 0.25 * Mp[2:]
+            cum = np.concatenate([[0.0], np.cumsum(Mc * np.diff(nodes))])
+            nodes = np.interp(np.linspace(0, cum[-1], n), cum, nodes)
+            nodes[0], nodes[-1] = x[0], x[-1]
+        steps = np.diff(nodes)
+        return nodes, float(np.max(np.maximum(steps[1:] / steps[:-1], steps[:-1] / steps[1:])))
+
+    passes = 4
+    nodes, ratio = build(passes)
+    while ratio > max_ratio and passes < 4096:
+        passes *= 2
+        nodes, ratio = build(passes)
+    return nodes, ratio
+
+
 def _trapz_weights(x):
     """Trapezoid-rule weights for nodes x (on a periodic grid the two end nodes are one point, so they sum to one
     full weight there, as they should)."""
@@ -895,10 +964,17 @@ class Mesh:
             if np.any(steps <= 0):
                 raise ValueError(f"physics coordinates of '{dname}' must be increasing")
             uniform = bool(np.allclose(steps, steps[0], rtol=1e-9))
-            if dname != "t" and not uniform:
-                raise ValueError(f"spatial dimension '{dname}' must be uniformly spaced (central differences)")
             grid[dname] = {"n": n, "min": float(coords[0]), "max": float(coords[-1]),
                            "spacing": float(coords[-1] - coords[0]) / (n - 1), "coords": coords, "uniform": uniform}
+            if dname != "t" and not uniform:  # stretched grid: metrics of x(xi), xi = 0..1 uniform
+                if n < 4:
+                    raise ValueError(f"stretched dimension '{dname}' needs at least 4 nodes")
+                hx = 1.0 / (n - 1)
+                xg = np.concatenate([[3 * coords[0] - 3 * coords[1] + coords[2]], coords,
+                                     [3 * coords[-1] - 3 * coords[-2] + coords[-3]]])
+                grid[dname].update(xi_spacing=hx, J=jnp.asarray((xg[2:] - xg[:-2]) / (2 * hx)),
+                                   J2=jnp.asarray((xg[2:] - 2 * xg[1:-1] + xg[:-2]) / hx ** 2),
+                                   max_ratio=float(np.max(np.maximum(steps[1:] / steps[:-1], steps[:-1] / steps[1:]))))
         if "t" not in grid:
             raise ValueError("the network has no time dimension 't'")
         self.grid = grid

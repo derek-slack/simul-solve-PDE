@@ -33,7 +33,7 @@ def burgers():
             for r in runs:  # Richardson extrapolation of lambda2 from the last two grids (second order in h)
                 last = {}
                 for h in r["history"]:
-                    if "nx_factor" in h:
+                    if isinstance(h.get("nx_factor"), (int, float)):  # uniform grids only
                         last[h["nx_factor"]] = h["lambda2"]
                 f = sorted(last)
                 rich.append(100 * abs(last[f[-1]] + (last[f[-1]] - last[f[-2]]) / 3 - 0.01 / np.pi) / (0.01 / np.pi)

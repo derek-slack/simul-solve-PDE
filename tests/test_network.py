@@ -7,7 +7,7 @@ import jax
 jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp  # noqa: E402
 
-from simul_solve.PhysicalNetwork import Mesh, Network, Ops, Solver  # noqa: E402
+from simul_solve.PhysicalNetwork import Mesh, Network, Ops, Solver, equidistribute  # noqa: E402
 from simul_solve.boundary import Dirichlet, Extrapolate, Neumann, Periodic  # noqa: E402
 from simul_solve import transforms as tr  # noqa: E402
 
@@ -464,3 +464,58 @@ def test_augmented_lagrangian_enforces_physics_at_moderate_weight():
     seq = norms + [final]  # linear convergence, at a rate set by p_weight
     assert all(b < 0.8 * a for a, b in zip(seq, seq[1:])) and final < 0.1 * norms[0], seq
     assert abs(float(net._flat_to_vec(x)[1]["D"]) / D_true - 1) < 0.1
+
+
+# ---------------------------------------------------------------------------------------- stretched (adapted) grids
+def stretched_net(n, x_nodes=None):
+    net = Network()
+    net.create_states(["U"], [["t", "x"]], [[[0.0, 1.0], [-1.0, 1.0]]], [{"Num PLP": 5, "Num DLP": 0}],
+                      [[{"Num PLP": 5}, {"Num PLP": n}]])
+    net.create_parameters(["a"])
+    xi = np.linspace(-1, 1, n)
+    net.set_grid({"x": np.tanh(1.5 * xi) / np.tanh(1.5) if x_nodes is None else x_nodes})
+    return net
+
+
+def test_stretched_grid_derivatives_exact_for_linear_and_second_order():
+    errs = []
+    for n in (41, 81):
+        net = stretched_net(n)
+        x = np.asarray(net.coords["x"])
+        assert not net.mesh.grid["x"]["uniform"]
+        ops = Ops(net, net.t_nodes, {}, {})
+        lin = jnp.tile(jnp.asarray(x), (5, 1))
+        assert np.max(np.abs(np.asarray(ops.d(lin, "x", like="U")) - 1)) < 1e-10
+        assert np.max(np.abs(np.asarray(ops.d(lin, "xx", like="U")))) < 1e-8
+        u = jnp.tile(jnp.sin(3 * jnp.asarray(x)), (5, 1))
+        e1 = np.max(np.abs(np.asarray(ops.d(u, "x", like="U"))[0, 1:-1] - 3 * np.cos(3 * x[1:-1])))
+        e2 = np.max(np.abs(np.asarray(ops.d(u, "xx", like="U"))[0, 1:-1] + 9 * np.sin(3 * x[1:-1])))
+        errs.append((e1, e2))
+    assert errs[0][0] / errs[1][0] > 3.3 and errs[0][1] / errs[1][1] > 3.3, errs  # second order
+
+
+def test_equidistribute_clusters_at_a_front_and_stays_smooth():
+    x = np.linspace(-1, 1, 801)
+    u = np.vstack([-np.tanh(x / 0.01), -np.tanh((x - 0.3) / 0.05)])
+    nodes, ratio = equidistribute(x, u, 129)
+    assert nodes[0] == -1 and nodes[-1] == 1 and np.all(np.diff(nodes) > 0)
+    h = np.diff(nodes)
+    assert h.min() < 0.2 * (2 / 128) and ratio <= 1.2 + 1e-9, (h.min(), ratio)
+    near = np.abs(0.5 * (nodes[1:] + nodes[:-1])) < 0.05
+    assert near.sum() > 15  # a fifth of the cells within 0.05 of the sharpest front
+
+
+def test_space_colored_jacobian_exact_on_stretched_grid():
+    from simul_solve.gauss_newton import SparseJacobian
+    net = stretched_net(37)
+    U, P = net.states["U"], net.parameters
+    net.set_physics_equation("U", lambda: -P["a"] * U * U.derivative["x"] + 0.05 * U.derivative["xx"])
+    net.set_boundary_condition("U", "x", (Dirichlet(0.1), Neumann(0.2)))
+    rng = np.random.default_rng(4)
+    net.add_scattered_data("U", {"t": rng.uniform(0, 1, 30), "x": rng.uniform(-1, 1, 30)}, rng.normal(size=30))
+    net.set_initial_roughness("U", 1.0)
+    net.discretize(scaling="integral")
+    x = net._vec_to_flat({"U": rng.normal(size=(5, 37))}, {"a": 0.7})
+    J = SparseJacobian(net, batch=7)(x).toarray()
+    Jd = np.asarray(jax.jacfwd(net.residuals)(x))
+    assert np.max(np.abs(J - Jd)) < 1e-10 * np.max(np.abs(Jd))
