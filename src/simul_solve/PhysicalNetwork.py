@@ -727,53 +727,68 @@ class Network:
         return np.concatenate(out).astype(int)
 
     def residual_space_anchors(self, data=None):
-        """(anchors, period): for each entry of residuals() a spatial node index such that every state node it uses
-        lies within a few nodes of it (see gauss_newton.SPACE_RADIUS), measured around the circle of period nodes
-        when the dimension is periodic (period = n - 1: the end nodes are one point), else period None.
-        None where no such index exists: observations (arbitrary functions of the state), more than one spatial
-        dimension, or periodic conditions on some states only; the Jacobian is then colored in time only."""
-        dims = {d for st in self.states.values() for d in list(st.axes_map)[1:]}
-        if len(dims) != 1 or self.observations:
+        """(anchors, periods): for each entry of residuals() a spatial node (one index per spatial dimension, array
+        of shape (n_residuals, n_dims)) such that every state node it uses lies within SPACE_RADIUS nodes of it in
+        each dimension (see gauss_newton), and per dimension the period (n - 1 nodes: the end nodes are one point) if
+        it is periodic for every state, else None. Returns None where no such anchor exists: observations (arbitrary
+        functions of the state), states on different spatial grids, or a dimension periodic for some states only;
+        the Jacobian is then colored in time only."""
+        if self.observations:
             return None
-        periodic = [all(isinstance(c, Periodic) for pair in st.bc.values() for c in pair)
-                    for st in self.states.values()]
-        partly = [any(isinstance(c, Periodic) for pair in st.bc.values() for c in pair) for st in self.states.values()]
-        if any(partly) and not all(periodic):
+        sts = list(self.states.values())
+        dims = list(sts[0].axes_map)[1:]
+        if any(list(st.axes_map)[1:] != dims for st in sts) or not dims:
             return None
-        period = (next(iter(self.states.values())).grid_shape[1] - 1) if all(periodic) else None
+        S = tuple(sts[0].grid_shape[1:])
+        if any(tuple(st.grid_shape[1:]) != S for st in sts):
+            return None
+        periods = []
+        for k, dim in enumerate(dims):
+            per = [all(isinstance(c, Periodic) for c in st.bc[dim]) for st in sts]
+            some = [any(isinstance(c, Periodic) for c in st.bc[dim]) for st in sts]
+            if any(some) and not all(per):
+                return None
+            periods.append(S[k] - 1 if all(per) else None)
         nt = int(self.t_nodes.shape[0])
+        d = len(dims)
+        all_nodes = np.indices(S).reshape(d, -1).T  # row-major, as ravel
         out = []
-        for st in self.states.values():
-            nx = st.grid_shape[1]
-            out.append(np.tile(np.arange(nx), nt - 1))
-        for st in self.states.values():
-            nx = st.grid_shape[1]
-            for left, right in st.bc.values():
-                for cond, node in ((left, 0), (right, nx - 1)):
+        for st in sts:  # physics defects
+            out.append(np.tile(all_nodes, (nt - 1, 1)))
+        for st in sts:  # Dirichlet boundary residuals: node array (nt, other dims..., 1), raveled
+            for k, dim in enumerate(dims):
+                left, right = st.bc[dim]
+                other = [S[i] for i in range(d) if i != k]
+                rest = np.indices(other).reshape(d - 1, -1).T if other else np.zeros((1, 0), int)
+                for cond, pos in ((left, 0), (right, S[k] - 1)):
                     if cond.is_dirichlet:
-                        out.append(np.full(nt, node))
-        for s in self.initial_conditions:
-            out.append(np.arange(self.states[s].grid_shape[1]))
+                        full = np.insert(rest, k, pos, axis=1)
+                        out.append(np.tile(full, (nt, 1)))
+        for s_ in self.initial_conditions:
+            out.append(all_nodes)
         mesh = self._require_mesh()
-        for s, true in (data or {}).items():
-            st = self.states[s]
+        for s_, true in (data or {}).items():
+            st = self.states[s_]
             if st.options.get("Num DLP", 0) == 0:
                 continue
             shape = np.shape(true)
-            dim = list(st.axes_map)[1]
-            j = (np.asarray(mesh.interp[s][dim][0]) if mesh.has_data_grid(s) and dim in mesh.interp[s]
-                 else np.arange(shape[1]))
-            out.append(np.broadcast_to(j[None, :], shape).ravel())
+            per_dim = []
+            for k, dim in enumerate(dims):
+                per_dim.append(np.asarray(mesh.interp[s_][dim][0]) if mesh.has_data_grid(s_) and dim in mesh.interp[s_]
+                               else np.arange(shape[1 + k]))
+            grids = np.meshgrid(*per_dim, indexing="ij")
+            nodes = np.stack([g.ravel() for g in grids], 1)
+            out.append(np.tile(nodes, (shape[0], 1)))
         for e in self.scattered:
-            idx = e["stencils"][0][0]
-            out.append(idx[:, 0] + (2 if idx.shape[1] == 4 else 0))
-        for s in self.roughness:
-            out.append(np.arange(self.states[s].grid_shape[1]))
-        for s in self.boundary_roughness:
-            nx = self.states[s].grid_shape[1]
-            for pos in self._free_sides(s):
-                out.append(np.full(nt - 1, 0 if pos == 0 else nx - 1))
-        return np.concatenate(out).astype(int), period
+            cols = [idx[:, 0] + (2 if idx.shape[1] == 4 else 0) for idx, _ in e["stencils"]]
+            out.append(np.stack(cols, 1))
+        for s_ in self.roughness:  # one block per spatial dimension, each over all nodes
+            out += [all_nodes] * d
+        for s_ in self.boundary_roughness:
+            n1 = S[0]
+            for pos in self._free_sides(s_):
+                out.append(np.full((nt - 1, 1), 0 if pos == 0 else n1 - 1))
+        return np.concatenate(out).astype(int), periods
 
     def obj_func(self, x, data=None):
         L = self.loss_terms(x, data)

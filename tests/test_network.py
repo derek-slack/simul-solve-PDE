@@ -410,7 +410,7 @@ def test_space_colored_jacobian_is_exact(left, right):
     net.discretize(scaling="integral")
     x = net._vec_to_flat({"U": rng.normal(size=(7, 37))}, {"a": 0.7, "b": 0.05})
     jac = SparseJacobian(net, data, batch=7)
-    assert jac.anchor is not None and (jac.period == 36) == isinstance(left, Periodic)
+    assert jac.anchor is not None and (jac.periods[0] == 36) == isinstance(left, Periodic)
     J = jac(x).toarray()
     Jd = np.asarray(jax.jacfwd(lambda p: net.residuals(p, data))(x))
     assert np.max(np.abs(J - Jd)) < 1e-10 * np.max(np.abs(Jd))
@@ -672,4 +672,67 @@ def test_evidence_fixed_point_for_boundary_prior():
         vals.append(v)
     best = grid[int(np.argmax(vals))]
     assert abs(np.log(best / sb)) < 0.11, (sb, best)
+    ses.close()
+
+
+# ------------------------------------------------------------------------------------------------- two dimensions
+def burgers2d_net(nx=9, ny=7, nt=5, x_nodes=None, periodic_y=False, seed=0):
+    net = Network()
+    dims = [["t", "x", "y"], ["t", "x", "y"]]
+    rng_ = [[[0.0, 0.5], [0.0, 1.0], [0.0, 1.0]]] * 2
+    net.create_states(["U", "V"], dims, rng_, [{"Num PLP": nt, "Num DLP": 0}] * 2,
+                      [[{"Num PLP": nt}, {"Num PLP": nx}, {"Num PLP": ny}]] * 2)
+    net.create_parameters(["nu"], transforms={"nu": "log"})
+    net.set_grid({"x": x_nodes} if x_nodes is not None else None)
+    U, V, P = net.states["U"], net.states["V"], net.parameters
+
+    def rhs(t, X, th, u, ops, s):
+        a = X[s]
+        return (-X["U"] * ops.d(a, "x", like=s) - X["V"] * ops.d(a, "y", like=s)
+                + th["nu"] * (ops.d(a, "xx", like=s) + ops.d(a, "yy", like=s)))
+
+    net.set_physics_equation("U", lambda t, X, th, u, ops: rhs(t, X, th, u, ops, "U"))
+    net.set_physics_equation("V", lambda t, X, th, u, ops: rhs(t, X, th, u, ops, "V"))
+    for s in ("U", "V"):
+        net.set_boundary_condition(s, "x", Dirichlet(0.3))
+        net.set_boundary_condition(s, "y", Periodic() if periodic_y else Dirichlet(0.1))
+        net.set_initial_roughness(s, 0.5)
+    rng = np.random.default_rng(seed)
+    for s in ("U", "V"):
+        net.add_scattered_data(s, {"t": rng.uniform(0, 0.5, 40), "x": rng.uniform(0, 1, 40),
+                                   "y": rng.uniform(0, 1, 40)}, rng.normal(size=40), sigma=0.1)
+    net.discretize(scaling="integral")
+    return net
+
+
+@pytest.mark.parametrize("variant", ["uniform", "stretched_x", "periodic_y"])
+def test_two_dimensional_colored_jacobian_is_exact(variant):
+    from simul_solve.gauss_newton import SparseJacobian
+    nx, ny = (21, 19) if variant == "periodic_y" else (11, 9)
+    x_nodes = np.tanh(1.2 * np.linspace(-1, 1, nx)) / np.tanh(1.2) * 0.5 + 0.5 if variant == "stretched_x" else None
+    net = burgers2d_net(nx, ny, x_nodes=x_nodes, periodic_y=variant == "periodic_y")
+    rng = np.random.default_rng(1)
+    x = net._vec_to_flat({"U": rng.normal(size=(5, nx, ny)), "V": rng.normal(size=(5, nx, ny))}, {"nu": 0.05})
+    jac = SparseJacobian(net, batch=16)
+    assert jac.anchor is not None and jac.anchor.shape[1] == 2
+    J = jac(x).toarray()
+    Jd = np.asarray(jax.jacfwd(net.residuals)(x))
+    assert np.max(np.abs(J - Jd)) < 1e-10 * np.max(np.abs(Jd))
+    assert np.isclose(float(jnp.sum(net.residuals(x) ** 2)), float(net.obj_func(x)), rtol=1e-12)
+
+
+def test_two_dimensional_prior_rank_matches_dense():
+    from simul_solve.gauss_newton import Session
+    net = burgers2d_net(9, 7)
+    x = net._vec_to_flat({"U": np.zeros((5, 9, 7)), "V": np.zeros((5, 9, 7))}, {"nu": 0.05})
+    ses = Session(net)
+    X, th = net._flat_to_vec(x)
+
+    def rough(u0):
+        XX = dict(X)
+        XX["U"] = X["U"].at[0].set(u0.reshape(9, 7))
+        return jnp.concatenate([jnp.ravel(v) for v in net._roughness_residuals(XX, net._theta_full(th))[:2]])
+
+    dense = int(np.linalg.matrix_rank(np.asarray(jax.jacfwd(rough)(jnp.zeros(63)))))
+    assert ses.prior_rank(x, "U") == dense
     ses.close()

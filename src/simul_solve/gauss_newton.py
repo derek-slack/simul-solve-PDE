@@ -17,12 +17,15 @@ discretized PDE, and L-BFGS needs thousands of iterations where Gauss-Newton nee
 
 import os
 import time
+from itertools import product
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import scipy.sparse as sps
 import scipy.sparse.linalg as spla
+
+from .PhysicalNetwork import Ops
 
 # PARDISO (Intel MKL) runs single-threaded unless MKL_NUM_THREADS is set: with its default thread pool, idle MKL
 # threads keep spinning after each solve and slow everything else on the CPU (measured: 23.9 s with the default, 15.9 s
@@ -98,19 +101,24 @@ class SparseJacobian:
         self.hyper = None
         self.kk = network.residual_intervals(data)
         anchors = network.residual_space_anchors(data) if space_coloring else None
-        self.anchor, self.period = anchors if anchors is not None else (None, None)
-        self.m = 2 * SPACE_RADIUS + 1
-        if self.period is not None:
-            divisors = [m for m in range(self.m, self.period // 2 + 1) if self.period % m == 0]
-            if divisors:
-                self.m = divisors[0]
-            else:
-                self.anchor = self.period = None
+        self.anchor, self.periods = anchors if anchors is not None else (None, None)
+        self.m = None
+        if self.anchor is not None:  # colors per dimension: index mod m (m divides the period of periodic dims)
+            self.m = []
+            for per in self.periods:
+                m = 2 * SPACE_RADIUS + 1
+                if per is not None:
+                    divisors = [mm for mm in range(m, per // 2 + 1) if per % mm == 0]
+                    if not divisors:
+                        self.anchor, self.m = None, None
+                        break
+                    m = divisors[0]
+                self.m.append(m)
         self.n_p = len(network.parameters)
         self.blocks, off = [], self.n_p
         for s, st in network.states.items():
             nt, nsp = st.grid_shape[0], int(np.prod(st.grid_shape[1:]))
-            self.blocks.append((s, off, nt, nsp))
+            self.blocks.append((s, off, nt, nsp, tuple(st.grid_shape[1:])))
             off += st.n_points
         self.n = off
         self.rows_for = {a: np.where(self.kk % 2 == a, self.kk, self.kk + 1) for a in (0, 1)}
@@ -136,25 +144,38 @@ class SparseJacobian:
                 "broughness": {k: jnp.asarray(v, dtype=float) for k, v in self.hyper.get("broughness", {}).items()},
                 "p_weight": jnp.asarray(self.hyper["p_weight"], dtype=float)}
 
+    def _color_nodes(self, S, combo):
+        """Flat spatial indices of the nodes of one color combination (per dimension a color or 'end')."""
+        per_dim = []
+        for k, c in enumerate(combo):
+            if c == "end":
+                per_dim.append(np.array([S[k] - 1]))
+            else:
+                per = self.periods[k]
+                per_dim.append(np.arange(c, per if per else S[k], self.m[k]))
+        grids = np.meshgrid(*per_dim, indexing="ij")
+        return np.ravel_multi_index(tuple(g.ravel() for g in grids), S)
+
     def _group_tangents(self, groups):
         V = np.zeros((len(groups), self.n))
         for b, g in enumerate(groups):
             if g[0] == "p":
                 V[b, g[1]] = 1.0
             else:
-                _, off, nt, nsp, a, j = g
-                if self.anchor is None or j == "end":
-                    cols = np.array([nsp - 1 if j == "end" else j])
-                else:
-                    cols = np.arange(j, self.period if self.period else nsp, self.m)
+                _, off, nt, nsp, S, a, combo = g
+                cols = np.array([combo]) if self.anchor is None else self._color_nodes(S, combo)
                 V[b, (off + np.arange(a, nt, 2)[:, None] * nsp + cols[None, :]).ravel()] = 1.0
         return V
 
     def __call__(self, x):
         groups = [("p", i) for i in range(self.n_p)]
-        for s, off, nt, nsp in self.blocks:
-            colors = list(range(self.m)) + (["end"] if self.period else []) if self.anchor is not None else range(nsp)
-            groups += [("s", off, nt, nsp, a, j) for a in (0, 1) for j in colors]
+        for s, off, nt, nsp, S in self.blocks:
+            if self.anchor is None:
+                combos = range(nsp)
+            else:
+                lists = [list(range(m)) + (["end"] if per else []) for m, per in zip(self.m, self.periods)]
+                combos = list(product(*lists))
+            groups += [("s", off, nt, nsp, S, a, c) for a in (0, 1) for c in combos]
         rows, cols, vals = [], [], []
         x = jnp.asarray(x)
         T = self.timing
@@ -175,18 +196,23 @@ class SparseJacobian:
                 if g[0] == "p":
                     c = np.full(nz.size, g[1])
                 else:
-                    _, off, nt, nsp, a, j = g
-                    if j == "end":
-                        jj = nsp - 1
-                    elif self.anchor is not None:  # the one node of this color within reach of the anchor
-                        lo = self.anchor[nz] - SPACE_RADIUS
-                        jj = lo + (j - lo) % self.m
-                        if self.period:
-                            jj = jj % self.period
-                        elif np.any((jj < 0) | (jj >= nsp)):
-                            raise RuntimeError("residual depends on a node outside the grid: coloring failed")
-                    else:
-                        jj = j
+                    _, off, nt, nsp, S, a, combo = g
+                    if self.anchor is None:
+                        jj = combo
+                    else:  # in each dimension, the one node of this color within reach of the anchor
+                        idx = []
+                        for k, ck in enumerate(combo):
+                            if ck == "end":
+                                idx.append(np.full(nz.size, S[k] - 1))
+                                continue
+                            lo = self.anchor[nz, k] - SPACE_RADIUS
+                            jk = lo + (ck - lo) % self.m[k]
+                            if self.periods[k]:
+                                jk = jk % self.periods[k]
+                            elif np.any((jk < 0) | (jk >= S[k])):
+                                raise RuntimeError("residual depends on a node outside the grid: coloring failed")
+                            idx.append(jk)
+                        jj = np.ravel_multi_index(tuple(idx), S)
                     c = off + self.rows_for[a][nz] * nsp + jj
                 rows.append(nz)
                 cols.append(c)
@@ -452,25 +478,33 @@ class Session:
         return self.hat_traces(x, {"r": rows}, probes, seed, exact)[0]["r"]
 
     def prior_rank(self, x, state):
-        """Rank of the roughness operator of a state (its null space: what the prior leaves free, e.g. straight
-        lines for a second-derivative prior with extrapolated ends). Computed once per state."""
-        if state not in self._rank:
-            X, theta = self.net._flat_to_vec(jnp.asarray(x))
-            theta = self.net._theta_full(theta)
+        """Rank of the initial-state roughness operator of a state: what it leaves free is its null space. In one
+        spatial dimension it is computed densely; in several, the operator stacks one second difference per dimension,
+        so its null space is the product of the 1-D null spaces and rank = N - prod_k nullity_k, from 1-D operators
+        only. Computed once per state."""
+        if state in self._rank:
+            return self._rank[state]
+        X, theta = self.net._flat_to_vec(jnp.asarray(x))
+        theta = self.net._theta_full(theta)
+        st = self.net.states[state]
+        dims = list(st.axes_map)[1:]
+        S = tuple(st.grid_shape[1:])
+        t0 = self.net.t_nodes[:1]
+        ops = Ops(self.net, t0, theta, self.net.inputs.at(t0))
+        nullities = []
+        for k, dim in enumerate(dims):
+            def line_op(v, k=k, dim=dim):
+                shape = [1] * len(S)
+                shape[k] = S[k]
+                field = jnp.broadcast_to(jnp.reshape(v, shape), S)[None]  # varies along dim k only
+                d2 = ops.d(field, dim + dim, like=state)[0]
+                return d2[tuple(slice(None) if i == k else 0 for i in range(len(S)))]  # one line along dim k
 
-            def rough(u0):
-                XX = dict(X)
-                XX[state] = X[state].at[0].set(u0)
-                own = [k for k in self.net.roughness].index(state)
-                n_dims = len(self.net.states[state].axes_map) - 1
-                parts = self.net._roughness_residuals(XX, theta, {state: 1.0})
-                start = sum(len(self.net.states[k].axes_map) - 1 for k in list(self.net.roughness)[:own])
-                return jnp.concatenate([jnp.ravel(v) for v in parts[start:start + n_dims]])
-
-            M = np.asarray(jax.jacfwd(rough)(X[state][0]))
-            M = M.reshape(M.shape[0], -1)
-            self._rank[state] = int(np.linalg.matrix_rank(M))
-        return self._rank[state]
+            D = np.asarray(jax.jacfwd(line_op)(jnp.zeros(S[k])))
+            nullities.append(S[k] - int(np.linalg.matrix_rank(D)))
+        rank = int(np.prod(S)) - int(np.prod(nullities)) if len(S) > 1 else S[0] - nullities[0]
+        self._rank[state] = rank
+        return rank
 
     # ------------------------------------------------------------------ evidence-based hyperparameters
     def tune(self, x, roughness=True, physics=False, iterations=10, probes=30, tol=0.02, refit_iter=30,
