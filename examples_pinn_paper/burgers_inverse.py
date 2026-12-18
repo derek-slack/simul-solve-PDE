@@ -58,7 +58,7 @@ def errors(l1, l2):
 
 # ----------------------------------------------------------------------------------------------- collocation
 def build_colloc(D, noise, nx_factor, rough_sigma):
-    nt, nx = D["t"].size, (D["x"].size - 1) * nx_factor + 1
+    nt, nx = D["t"].size, int(round((D["x"].size - 1) * nx_factor)) + 1  # nx_factor < 1: coarser than the data
     net = Network()
     net.create_states(["U"], [["t", "x"]], [[[D["t"][0], D["t"][-1]], [-1.0, 1.0]]],
                       [{"Num PLP": nt, "Num DLP": 0}], [[{"Num PLP": nt}, {"Num PLP": nx}]])
@@ -74,13 +74,27 @@ def build_colloc(D, noise, nx_factor, rough_sigma):
     return net
 
 
+def estimate_ic(D, x_nodes, t_max=0.02):
+    """The initial state from the data alone: a smoothing spline (smoothing chosen by generalized cross-validation)
+    through the points with t <= t_max (about 60 of the 2000), averaged where an x appears more than once."""
+    from scipy.interpolate import make_smoothing_spline
+    m = D["tq"] <= t_max
+    xs, inv = np.unique(D["xq"][m], return_inverse=True)
+    us = np.bincount(inv, weights=D["uq"][m]) / np.bincount(inv)
+    spline = make_smoothing_spline(xs, us)
+    return spline(x_nodes), int(m.sum())
+
+
 def run_colloc(D, noise, factors=(4,), weights=(1e6,), max_iter=50, rough_sigma=10.0, solver="gauss-newton",
-               precond=None, lbfgs_iter=20000, stage_time=None):
+               precond=None, lbfgs_iter=20000, stage_time=None, init="forward"):
     """Continuation: solve on the first grid from the data interpolated onto it, then each later stage (a finer grid
     and/or a larger physics weight) from the previous solution interpolated onto its grid.
 
     solver 'gauss-newton' (sparse Levenberg-Marquardt) or 'lbfgs' (everything is loss and gradient evaluations: the
-    GPU-friendly path). precond 'diag' rescales the unknowns for L-BFGS by the square roots of the diagonal of J^T J at
+    GPU-friendly path). init 'forward' (default) starts the first grid from a forward solve: the initial state
+    estimated from the earliest data (estimate_ic), integrated with the starting parameters, so the states start smooth
+    and consistent with the discretized equations; 'data' starts from the scattered data interpolated onto the grid.
+    precond 'diag' rescales the unknowns for L-BFGS by the square roots of the diagonal of J^T J at
     the start of each stage (column norms of the Jacobian: computable with the same colored JVPs on a GPU)."""
     hist, t_off, it_off, prev = [], 0.0, 0, None
     for f, weight in zip(factors, weights):
@@ -88,15 +102,24 @@ def run_colloc(D, noise, factors=(4,), weights=(1e6,), max_iter=50, rough_sigma=
         net = build_colloc(D, noise, f, rough_sigma)
         net.p_weight = weight
         tg, xg = np.meshgrid(np.asarray(net.t_nodes), net.coords["x"], indexing="ij")
-        if prev is None:  # the scattered data interpolated onto the grid (nearest-neighbour outside their hull)
-            pts = np.c_[D["tq"], D["xq"]]
-            U0 = griddata(pts, D["uq"], (tg, xg), method="linear")
-            U0 = np.where(np.isnan(U0), griddata(pts, D["uq"], (tg, xg), method="nearest"), U0)
-            th0 = {"l1": 0.0, "l2": np.exp(-6.0)}
+        if prev is None:
+            th0 = {"l1": 0.0, "l2": np.exp(-6.0)}  # the PINN's starting guess
+            if init == "forward":
+                from simul_solve.forward import ForwardSolver
+                ic, n_ic = estimate_ic(D, np.asarray(net.coords["x"]))
+                x = ForwardSolver(net).initial_guess(th0, X0={"U": ic})
+                jax.block_until_ready(x)
+                print(f"  forward-solve start: initial state from {n_ic} points (t <= 0.02), "
+                      f"{time.time() - t_build:.1f} s", flush=True)
+            else:  # the scattered data interpolated onto the grid (nearest-neighbour outside their hull)
+                pts = np.c_[D["tq"], D["xq"]]
+                U0 = griddata(pts, D["uq"], (tg, xg), method="linear")
+                U0 = np.where(np.isnan(U0), griddata(pts, D["uq"], (tg, xg), method="nearest"), U0)
+                x = net._vec_to_flat({"U": U0}, th0)
         else:
             xp, Up, th0 = prev
             U0 = np.stack([np.interp(net.coords["x"], xp, row) for row in Up])
-        x = net._vec_to_flat({"U": U0}, th0)
+            x = net._vec_to_flat({"U": U0}, th0)
         report = lambda p: errors(*[net._flat_to_vec(p)[1][k] for k in ("l1", "l2")])
         if solver == "gauss-newton":
             x, h = levenberg_marquardt(net, x, max_iter=max_iter, tol=1e-10, report=report, verbose=False, batch=32)
@@ -176,7 +199,7 @@ def main():
     ap.add_argument("--max-iter", type=int, default=50000)
     ap.add_argument("--time-limit", type=float)
     ap.add_argument("--factors", default="4", help="collocation: grids (physics nodes per data spacing in x), "
-                    "coarse to fine, e.g. 4,8,16")
+                    "coarse to fine, e.g. 4,8,16; fractions give grids coarser than the data, e.g. 0.25,1,4")
     ap.add_argument("--weights", default=None, help="collocation: physics weight per stage (default 1e6 each)")
     ap.add_argument("--rough-sigma", type=float, default=10.0, help="collocation: initial-roughness prior, typical curvature (0: none)")
     ap.add_argument("--gn-iter", type=int, default=50, help="collocation: Gauss-Newton iterations per stage")
@@ -184,6 +207,8 @@ def main():
     ap.add_argument("--precond", choices=["none", "diag"], default="none", help="collocation L-BFGS: rescaling")
     ap.add_argument("--lbfgs-iter", type=int, default=20000, help="collocation L-BFGS: iterations per stage")
     ap.add_argument("--stage-time", type=float, default=None, help="collocation L-BFGS: seconds per stage")
+    ap.add_argument("--init", choices=["forward", "data"], default="forward",
+                    help="collocation: start from a forward solve (default) or from the data interpolated")
     ap.add_argument("--out", default=os.path.join(HERE, "results"))
     a = ap.parse_args()
     D = load_data(a.noise, a.seed)
@@ -191,17 +216,19 @@ def main():
     t0 = time.time()
     if a.method == "colloc":
         os.makedirs(a.out, exist_ok=True)
-        factors = [int(f) for f in a.factors.split(",")]
+        factors = [float(f) for f in a.factors.split(",")]
+        factors = [int(f) if f == int(f) else f for f in factors]
         weights = [float(w) for w in a.weights.split(",")] if a.weights else [1e6] * len(factors)
         hist, u_err, terms = run_colloc(D, a.noise, factors, weights, a.gn_iter, rough_sigma=a.rough_sigma,
                                         solver=a.solver, precond=None if a.precond == "none" else a.precond,
-                                        lbfgs_iter=a.lbfgs_iter, stage_time=a.stage_time)
+                                        lbfgs_iter=a.lbfgs_iter, stage_time=a.stage_time, init=a.init)
     else:
         hist, u_err, terms = run_pinn(D, a.seed, a.max_iter, time_limit=a.time_limit)
     print(f"  total {time.time() - t0:.1f} s, relative L2 error of u on the 256 x 100 grid {u_err:.3e}")
     os.makedirs(a.out, exist_ok=True)
     tag = f"_f{a.factors.replace(',', '-')}" + (f"_w{a.weights.replace(',', '-')}" if a.weights else "") \
-        + (f"_lbfgs-{a.precond}" if a.solver == "lbfgs" else "") if a.method == "colloc" else ""
+        + (f"_lbfgs-{a.precond}" if a.solver == "lbfgs" else "") + ("_init-data" if a.init == "data" else "") \
+        if a.method == "colloc" else ""
     with open(os.path.join(a.out, f"burgers_{a.method}_noise{a.noise:g}_seed{a.seed}{tag}.json"), "w") as f:
         json.dump(dict(problem="burgers_inverse", method=a.method, noise=a.noise, seed=a.seed, u_rel_l2=u_err, args=vars(a),
                        loss_terms=terms, history=hist), f, indent=1)
