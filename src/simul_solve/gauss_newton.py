@@ -490,18 +490,25 @@ class Session:
                    is then as good as any finite weight). In that case p_weight is left unchanged, with a warning.
 
         Both are updated together from one factorization per step, then the fit is redone. Only traces are needed
-        (Hutchinson, or exact for small problems), no log-determinants. Each step changes a hyperparameter by at most
-        max_factor. Start from a converged fit: from a poor one (e.g. physics parameters far off) the updates can run
+        (Hutchinson, or exact for small problems), no log-determinants. The same random probes are used at every
+        step, so the update is a deterministic map and its convergence can be detected. A prior whose directions are
+        already all fixed by the prior itself (gamma > 0.99 rank: the data say nothing more about them, e.g. constant
+        boundary values) is left as it is from then on, since tightening it further changes nothing. Each step changes
+        a hyperparameter by at most max_factor. Start from a converged fit: from a poor one (e.g. physics parameters far off) the updates can run
         away. Returns (x, history: per step the old and new values, the gammas, and the refit)."""
         hist = []
         t0 = time.time()
+        frozen = set()
         for it in range(iterations):
             groups, r = self.row_groups(x)
+            groups = {k: v for k, v in groups.items() if k not in frozen}
             if not physics:
                 groups.pop("physics", None)
             if not roughness:
                 groups = {k: v for k, v in groups.items() if not k.startswith(("prior:", "bprior:"))}
-            gam, J = self.hat_traces(x, groups, probes=probes, seed=it, exact=exact)
+            if not groups:
+                break
+            gam, J = self.hat_traces(x, groups, probes=probes, seed=0, exact=exact)
             info, new_r, new_b, new_p = {}, {}, {}, None
             for name, idx in groups.items():
                 if name.startswith("bprior:"):
@@ -509,8 +516,12 @@ class Session:
                     sigma = self.hyper["broughness"][s]
                     rho2 = float(np.sum((r[idx] * sigma) ** 2))
                     rank = len(idx)  # first differences in time: full row rank
-                    free = max(rank - gam[name], 1e-3 * rank)
-                    new_b[s] = float(np.clip(np.sqrt(rho2 / free), sigma / max_factor, sigma * max_factor))
+                    if gam[name] > 0.99 * rank:
+                        frozen.add(name)
+                        new_b[s] = sigma
+                    else:
+                        free = rank - gam[name]
+                        new_b[s] = float(np.clip(np.sqrt(rho2 / free), sigma / max_factor, sigma * max_factor))
                     info[f"boundary {s}"] = dict(sigma=sigma, sigma_new=new_b[s], gamma=gam[name], rank=rank,
                                                  rate2=rho2)
                 elif name.startswith("prior:"):
@@ -518,8 +529,12 @@ class Session:
                     sigma = self.hyper["roughness"][s]
                     rho2 = float(np.sum((r[idx] * sigma) ** 2))
                     rank = self.prior_rank(x, s)
-                    free = max(rank - gam[name], 1e-3 * rank)
-                    new_r[s] = float(np.clip(np.sqrt(rho2 / free), sigma / max_factor, sigma * max_factor))
+                    if gam[name] > 0.99 * rank:
+                        frozen.add(name)
+                        new_r[s] = sigma
+                    else:
+                        free = rank - gam[name]
+                        new_r[s] = float(np.clip(np.sqrt(rho2 / free), sigma / max_factor, sigma * max_factor))
                     info[s] = dict(sigma=sigma, sigma_new=new_r[s], gamma=gam[name], rank=rank, curvature2=rho2)
                 else:
                     pw = self.hyper["p_weight"]
@@ -559,6 +574,8 @@ class Session:
                       + f"; refit {h[-1]['iter']} it, {rec['time']:.1f} s", flush=True)
             if change < tol:
                 break
+        if verbose and frozen:
+            print(f"    held (prior already fixes every direction): {', '.join(sorted(frozen))}", flush=True)
         return x, hist
 
     def tune_roughness(self, x, **kw):
