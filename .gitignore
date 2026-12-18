@@ -6,3 +6,5 @@ __pycache__/
 *.egg-info/
 build/
 dist/
+examples_pinn_paper/results/*.npy
+examples_pinn_paper/results/*.log

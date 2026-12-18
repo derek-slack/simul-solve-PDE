@@ -1,3 +1,0 @@
-Burgers inverse, pinn, noise 0%, seed 0
-  PINN: 50000 it, 621.1 s, lambda1 1.000022 (0.002%), lambda2 0.0031764 (0.211%)
-  total 622.7 s, relative L2 error of u on the 256 x 100 grid 6.631e-04
