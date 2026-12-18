@@ -15,10 +15,11 @@ import optax.tree
 from jax.flatten_util import ravel_pytree
 
 
-def lbfgs_history(fun, x0, max_iter, chunk, report, tol=1e-12, time_limit=None, memory=10):
+def lbfgs_history(fun, x0, max_iter, chunk, report, tol=1e-12, time_limit=None, memory=10, rel_tol=None):
     """Minimize fun from x0 with L-BFGS. After every ``chunk`` iterations call report(x) -> dict and record it with
     the wall time (compilation included, as a user would see it). Stops at max_iter, gradient norm < tol, or
-    time_limit seconds. Returns (x, history list)."""
+    time_limit seconds, or when a whole chunk lowers the loss by less than rel_tol (relative).
+    Returns (x, history list)."""
     opt = optax.lbfgs(memory_size=memory)
     vg = optax.value_and_grad_from_state(fun)
 
@@ -48,6 +49,9 @@ def lbfgs_history(fun, x0, max_iter, chunk, report, tol=1e-12, time_limit=None, 
         g = float(optax.tree.norm(optax.tree.get(state, "grad")))
         hist.append(dict(iter=it_new, time=time.time() - t0, loss=float(fun(params)), grad=g, **report(params)))
         if it_new == it or g < tol or (time_limit and hist[-1]["time"] > time_limit):
+            break
+        prev_loss = hist[-2]["loss"]
+        if rel_tol and len(hist) > 2 and prev_loss - hist[-1]["loss"] < rel_tol * abs(prev_loss):
             break
         it = it_new
     return params, hist

@@ -440,3 +440,27 @@ def test_diagnostics_error_bars_are_calibrated():
     spread = np.std(est, ddof=1)
     assert 0.6 < spread / np.mean(pred) < 1.6, (spread, np.mean(pred))
     assert 0.6 < np.mean(ratios) < 1.4, ratios
+
+
+def test_augmented_lagrangian_enforces_physics_at_moderate_weight():
+    """Multiplier rounds drive the defects to zero without raising p_weight; the loss stays sum(r^2)."""
+    D_true = 0.5
+    z_s, t_s = np.array([0.08, 0.27, 0.43, 0.61, 0.82, 0.97]), np.linspace(0.02, 0.48, 15)
+    Z, T = np.meshgrid(z_s, t_s)
+    noisy = heat_exact(D_true, t_s, z_s).ravel() + 0.02 * np.random.default_rng(5).standard_normal(90)
+    net = heat_model(n_z=21, n_t=41)
+    net.add_scattered_data("U", {"t": T.ravel(), "z": Z.ravel()}, noisy, sigma=0.02)
+    net.discretize(scaling="integral")
+    net.p_weight, net.bc_weight, net.ic_weight = 1e3, 1e8, 1e8
+    from simul_solve.forward import ForwardSolver
+    s = Solver(net, "gauss-newton", {"maxiter": 50, "atol": 1e-12})
+    x = s.fit(ForwardSolver(net).initial_guess({"D": 0.3}))
+    norms = []
+    for _ in range(4):
+        norms.append(net.update_multipliers(x))
+        x = s.fit(x)
+        assert np.isclose(float(jnp.sum(net.residuals(x) ** 2)), float(net.obj_func(x)), rtol=1e-10)
+    final = float(jnp.sqrt(sum(jnp.sum(v ** 2) for v in net.scaled_defects(x).values())))
+    seq = norms + [final]  # linear convergence, at a rate set by p_weight
+    assert all(b < 0.8 * a for a, b in zip(seq, seq[1:])) and final < 0.1 * norms[0], seq
+    assert abs(float(net._flat_to_vec(x)[1]["D"]) / D_true - 1) < 0.1

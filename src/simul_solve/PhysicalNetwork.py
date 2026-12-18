@@ -92,6 +92,7 @@ class Network:
         self.scattered = []
         self.data_sigma = {}
         self.roughness = {}
+        self.defect_shift = {}
         self.scaling = "raw"
         self.initial_conditions = {}
         self.operators = {}
@@ -194,6 +195,34 @@ class Network:
                 else:
                     out.append(jnp.ravel(self.mesh.grid[dim]["spacing"] ** 2 * d2 / sigma))
         return out
+
+    # ------------------------------------------------------------ exact physics: augmented Lagrangian
+    def scaled_defects(self, x, data=None):
+        """The collocation defects c of each state at x, scaled as in the loss (without the multiplier shift)."""
+        r, blocks = self.residuals(x, data, blocks=True)
+        out, off = {}, 0
+        for (lab, n), (s, st) in zip(blocks, self.states.items()):
+            assert lab == "physics"
+            c = jnp.reshape(r[off:off + n], (st.grid_shape[0] - 1,) + tuple(st.grid_shape[1:])) / jnp.sqrt(self.p_weight)
+            out[s] = c - self.defect_shift[s] if s in self.defect_shift else c
+            off += n
+        return out
+
+    def update_multipliers(self, x, data=None):
+        """One multiplier update of the augmented Lagrangian that enforces the discretized physics exactly.
+
+        The physics term is p_weight * sum((c + shift)^2), with shift = multiplier / (2 p_weight) and c the scaled
+        defects. Minimizing the loss, calling this (shift += c), and minimizing again from the last solution drives c
+        to zero at a moderate p_weight: the states are then held to the equations and cannot follow measurement
+        noise, and p_weight only sets how fast the rounds converge. The update is element-wise. With no shift (the
+        default) the loss is the plain penalty. Returns the root of sum(c^2) before the update."""
+        c = self.scaled_defects(x, data)
+        for s, v in c.items():
+            self.defect_shift[s] = self.defect_shift.get(s, 0.0) + v
+        return float(jnp.sqrt(sum(jnp.sum(v ** 2) for v in c.values())))
+
+    def reset_multipliers(self):
+        self.defect_shift = {}
 
     def set_data_sigma(self, sigmas):
         """Measurement standard deviation of each state's gridded data: the data term becomes sum((pred - data)/sigma)^2,
@@ -387,9 +416,10 @@ class Network:
                 if mask is not None:
                     defect = defect * (1.0 - mask)
                 if self.scaling == "integral":
-                    total = total + jnp.sum(jnp.square(defect / dt) * dt * self._space_weights(s))
-                else:
-                    total = total + jnp.sum(jnp.square(defect))
+                    defect = defect / dt * jnp.sqrt(dt * self._space_weights(s))
+                if s in self.defect_shift:
+                    defect = defect + self.defect_shift[s]
+                total = total + jnp.sum(jnp.square(defect))
             return total
 
         self.physics_error = physics_loss
@@ -524,6 +554,8 @@ class Network:
                 d = d * (1.0 - mask)
             if self.scaling == "integral":
                 d = d / dt * jnp.sqrt(dt * self._space_weights(s))
+            if s in self.defect_shift:
+                d = d + self.defect_shift[s]
             labels.append("physics")
             parts.append(jnp.sqrt(self.p_weight) * d.ravel())
         # boundary
