@@ -40,6 +40,46 @@ def _spd_solve(M, b):
 SPACE_RADIUS = 4  # Hermite-Simpson with second derivatives reaches 2 nodes (3 at an extrapolated end)
 
 
+class SPDSolver:
+    """Repeated solves with sparse symmetric positive definite matrices that share a sparsity pattern, as in the
+    Levenberg-Marquardt loop (the pattern of J^T J + mu D stays put while its values change).
+
+    With pypardiso, PARDISO's analysis (fill-reducing reordering and symbolic factorization, phase 11) runs once per
+    pattern and each solve only refactors numerically and solves (phase 23); the analysis is redone automatically
+    when the pattern changes. Without pypardiso it falls back to a fresh SuperLU factorization per solve."""
+
+    def __init__(self):
+        try:
+            import pypardiso
+            self.solver = pypardiso.PyPardisoSolver(mtype=2)
+        except ImportError:
+            self.solver = None
+        self.key = None
+        self.analyses = 0
+
+    def solve(self, M, b):
+        M, b = M.astype(np.float64), np.asarray(b, dtype=np.float64)
+        if self.solver is None:
+            return spla.spsolve(M.tocsc(), b, permc_spec="COLAMD")
+        U = sps.triu(M, format="csr")
+        U.sort_indices()
+        key = (U.shape, U.nnz, hash(U.indptr.tobytes()), hash(U.indices.tobytes()))
+        s = self.solver
+        if key != self.key:
+            if self.key is not None:
+                s.free_memory(everything=False)
+            s.set_phase(11)
+            s._call_pardiso(U, np.zeros(U.shape[0]))
+            self.key = key
+            self.analyses += 1
+        s.set_phase(23)
+        return s._call_pardiso(U, np.ascontiguousarray(b))
+
+    def close(self):
+        if self.solver is not None:
+            self.solver.free_memory(everything=True)
+
+
 class SparseJacobian:
     def __init__(self, network, data=None, batch=64, space_coloring=True):
         self.net, self.data, self.batch = network, data, batch
@@ -143,6 +183,7 @@ def levenberg_marquardt(network, x0, data=None, max_iter=100, tol=1e-10, report=
     T.update({"setup (coloring, first residual + compile)": 0.0, "residuals": 0.0, "normal equations (J^T J, host)": 0.0,
               "linear solves (PARDISO, host)": 0.0, "report": 0.0})
     n_solves, n_res = 0, 0
+    lin = SPDSolver()
     t0 = time.time()
     x = np.asarray(x0, dtype=float)
     r = np.asarray(jac.f(x))
@@ -161,7 +202,7 @@ def levenberg_marquardt(network, x0, data=None, max_iter=100, tol=1e-10, report=
         accepted = False
         for _ in range(30):
             tt = time.perf_counter()
-            dx = _spd_solve(A + sps.diags(mu * d), -g)
+            dx = lin.solve(A + sps.diags(mu * d), -g)
             T["linear solves (PARDISO, host)"] += time.perf_counter() - tt
             n_solves += 1
             tt = time.perf_counter()
@@ -190,13 +231,16 @@ def levenberg_marquardt(network, x0, data=None, max_iter=100, tol=1e-10, report=
                   flush=True)
         if (rel_decrease < tol and rel_step < np.sqrt(tol)) or (time_limit and hist[-1]["time"] > time_limit):
             break
+    lin.close()
     total = time.time() - t0 + T["setup (coloring, first residual + compile)"]
     timing = dict(T, total=total, iterations=hist[-1]["iter"], linear_solves=n_solves, residual_evals=n_res,
+                  pardiso_analyses=lin.analyses,
                   unknowns=int(jac.n), jacobian_nnz=int(J.nnz) if hist[-1]["iter"] else 0)
     hist[-1]["timing"] = timing
     if profile:
         known = sum(v for k, v in T.items())
-        print(f"    profile: {timing['iterations']} iterations, {n_solves} linear solves, {jac.n} unknowns, "
+        print(f"    profile: {timing['iterations']} iterations, {n_solves} linear solves ({lin.analyses} analyses), "
+              f"{jac.n} unknowns, "
               f"J nnz {timing['jacobian_nnz']}, total {total:.2f} s", flush=True)
         for k, v in sorted(T.items(), key=lambda kv: -kv[1]):
             print(f"      {k:44s} {v:7.2f} s  {100 * v / total:5.1f}%", flush=True)

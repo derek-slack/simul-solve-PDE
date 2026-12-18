@@ -519,3 +519,24 @@ def test_space_colored_jacobian_exact_on_stretched_grid():
     J = SparseJacobian(net, batch=7)(x).toarray()
     Jd = np.asarray(jax.jacfwd(net.residuals)(x))
     assert np.max(np.abs(J - Jd)) < 1e-10 * np.max(np.abs(Jd))
+
+
+def test_spd_solver_reuses_analysis_and_matches_direct_solve():
+    import scipy.sparse as sps
+    import scipy.sparse.linalg as spla
+    from simul_solve.gauss_newton import SPDSolver
+    rng = np.random.default_rng(0)
+    n = 300
+    B = sps.random(n, n, density=0.02, random_state=1, format="csr")
+    A = (B.T @ B + sps.eye(n)).tocsr()
+    lin = SPDSolver()
+    for scale in (1.0, 3.0, 0.5):  # same pattern, new values
+        M = A + sps.diags(scale * A.diagonal())
+        b = rng.normal(size=n)
+        assert np.allclose(lin.solve(M, b), spla.spsolve(M.tocsc(), b), rtol=1e-8, atol=1e-10)
+    C = (A + sps.diags(np.ones(n - 1), 1) + sps.diags(np.ones(n - 1), -1) + 3 * sps.eye(n)).tocsr()  # new pattern
+    b = rng.normal(size=n)
+    assert np.allclose(lin.solve(C, b), spla.spsolve(C.tocsc(), b), rtol=1e-8, atol=1e-10)
+    if lin.solver is not None:
+        assert lin.analyses == 2
+    lin.close()
