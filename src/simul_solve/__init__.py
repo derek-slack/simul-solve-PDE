@@ -1,11 +1,11 @@
 """simul_solve: simultaneous state and parameter estimation for PDEs by direct collocation."""
 
 from .PhysicalNetwork import Inputs, Mesh, Network, Ops, Solver, equidistribute
-from .boundary import Dirichlet, Extrapolate, Neumann, Periodic
+from .boundary import Dirichlet, Extrapolate, Neumann, Periodic, Unknown
 from . import transforms
 
 __version__ = "0.1.0"
 
 __all__ = ["Network", "Mesh", "Solver", "Inputs", "Ops", "Dirichlet", "Neumann", "Periodic", "Extrapolate",
-           "equidistribute", "transforms"]
+           "Unknown", "equidistribute", "transforms"]
 # The forward solver needs diffrax (optional extra): from simul_solve.forward import ForwardSolver

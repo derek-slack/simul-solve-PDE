@@ -8,7 +8,7 @@ jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp  # noqa: E402
 
 from simul_solve.PhysicalNetwork import Mesh, Network, Ops, Solver, equidistribute  # noqa: E402
-from simul_solve.boundary import Dirichlet, Extrapolate, Neumann, Periodic  # noqa: E402
+from simul_solve.boundary import Dirichlet, Extrapolate, Neumann, Periodic, Unknown  # noqa: E402
 from simul_solve import transforms as tr  # noqa: E402
 
 
@@ -386,7 +386,7 @@ def test_gauss_newton_recovers_D_in_few_iterations():
 
 
 @pytest.mark.parametrize("left,right", [(Extrapolate(), Extrapolate()), (Dirichlet(0.1), Neumann(0.2)),
-                                        (Periodic(), Periodic())])
+                                        (Periodic(), Periodic()), (Unknown(), Unknown()), (Unknown(), Dirichlet(0.0))])
 def test_space_colored_jacobian_is_exact(left, right):
     """Coloring in space as well as time (non-periodic 1-D, nonlinear equation, scattered and gridded data)."""
     from simul_solve.gauss_newton import SparseJacobian
@@ -404,6 +404,8 @@ def test_space_colored_jacobian_is_exact(left, right):
     xs = np.r_[-1.0, 1.0, rng.uniform(-1, 1, 30)]
     net.add_scattered_data("U", {"t": rng.uniform(0, 1, 32), "x": xs}, rng.normal(size=32), sigma=0.1)
     net.set_initial_roughness("U", 0.01)
+    if isinstance(left, Unknown):
+        net.set_boundary_roughness("U", 0.5)
     data = {"U": rng.normal(size=(4, 5))}
     net.discretize(scaling="integral")
     x = net._vec_to_flat({"U": rng.normal(size=(7, 37))}, {"a": 0.7, "b": 0.05})
@@ -543,7 +545,7 @@ def test_spd_solver_reuses_analysis_and_matches_direct_solve():
 
 
 # ------------------------------------------------------------------------------- evidence for the prior strength
-def evidence_problem(seed=0):
+def evidence_problem(seed=0, free_ends=False):
     net = Network()
     net.create_states(["U"], [["t", "z"]], [[[0.0, 0.5], [0.0, 1.0]]], [{"Num PLP": 11, "Num DLP": 0}],
                       [[{"Num PLP": 11}, {"Num PLP": 21}]])
@@ -551,15 +553,19 @@ def evidence_problem(seed=0):
     net.set_grid()
     U, P = net.states["U"], net.parameters
     net.set_physics_equation("U", lambda: P["D"] * U.derivative["zz"])
-    net.set_boundary_condition("U", "z", Dirichlet(0.0))
+    net.set_boundary_condition("U", "z", Unknown() if free_ends else Dirichlet(0.0))
+    if free_ends:
+        net.set_boundary_roughness("U", 1.0)
     rng = np.random.default_rng(seed)
     tq, zq = rng.uniform(0.05, 0.5, 60), rng.uniform(0, 1, 60)
-    uq = np.exp(-0.3 * np.pi ** 2 * tq) * np.sin(np.pi * zq) + 0.01 * rng.standard_normal(60)
+    profile = np.cos if free_ends else np.sin  # with free ends, boundary values that change in time
+    uq = np.exp(-0.3 * np.pi ** 2 * tq) * profile(np.pi * zq) + 0.01 * rng.standard_normal(60)
     net.add_scattered_data("U", {"t": tq, "z": zq}, uq, sigma=0.01)
     net.set_initial_roughness("U", 1.0)
     net.discretize(scaling="integral")
     net.p_weight, net.bc_weight = 1e4, 1e6
-    x0 = net._vec_to_flat({"U": np.tile(np.sin(np.pi * np.asarray(net.coords["z"])), (11, 1))}, {"D": 0.2})
+    x0 = net._vec_to_flat({"U": np.tile((np.cos if free_ends else np.sin)(np.pi * np.asarray(net.coords["z"])),
+                                        (11, 1))}, {"D": 0.2})
     return net, x0
 
 
@@ -624,4 +630,46 @@ def test_physics_weight_evidence_is_flat_when_defects_are_absorbed():
     with pytest.warns(UserWarning, match="undetermined"):
         _, hist = ses.tune(x, roughness=False, physics=True, iterations=2, exact=True, verbose=False)
     assert hist[-1]["physics"]["p_weight_new"] == 1e6
+    ses.close()
+
+
+
+def test_unknown_boundary_has_no_defect_and_zero_slope():
+    net, x0 = evidence_problem(free_ends=True)
+    X, th = net._flat_to_vec(x0)
+    Xd = net.colloc_rhs(net.t_nodes, X, net._theta_full(th))
+    assert np.all(np.asarray(Xd["U"])[:, [0, -1]] == 0) and np.any(np.asarray(Xd["U"])[:, 1:-1] != 0)
+    r, blocks = net.residuals(x0, blocks=True)
+    n_phys = dict(blocks)["physics"]
+    defects = np.asarray(r[:n_phys]).reshape(10, 21)
+    assert np.all(defects[:, [0, -1]] == 0)
+    assert "bprior" in dict(blocks) and dict(blocks)["bprior"] == 10  # one end's 10 first differences
+    assert np.isclose(float(jnp.sum(r ** 2)), float(net.obj_func(x0)), rtol=1e-12)
+
+
+def test_evidence_fixed_point_for_boundary_prior():
+    """Free boundary values with a random-walk prior: the fixed point lands on the exact evidence maximum
+    -|r|^2/2 - log det(J^T J)/2 - rank log sigma_b, scanned over sigma_b (initial-state prior fixed)."""
+    from simul_solve.gauss_newton import Session
+    net, x0 = evidence_problem(free_ends=True)
+    ses = Session(net)
+    x, _ = ses.fit(x0)
+    x, _ = ses.tune(x, iterations=30, exact=True, tol=1e-4, verbose=False)  # both priors to their fixed point
+    sb = ses.hyper["broughness"]["U"]
+    rank = 2 * 10
+
+    def log_evidence(sig, xs):
+        xs, _ = ses.fit(xs, boundary_roughness={"U": sig})
+        f = lambda y: net.residuals(y, roughness={"U": jnp.asarray(ses.hyper["roughness"]["U"])},
+                                    boundary_roughness={"U": jnp.asarray(sig)})
+        r, J = np.asarray(f(xs)), np.asarray(jax.jacfwd(f)(xs))
+        return -0.5 * r @ r - 0.5 * np.linalg.slogdet(J.T @ J)[1] - rank * np.log(sig), xs
+
+    grid = sb * np.exp(np.linspace(-1.0, 1.0, 21))
+    vals, xs = [], x
+    for g in grid:
+        v, xs = log_evidence(g, xs)
+        vals.append(v)
+    best = grid[int(np.argmax(vals))]
+    assert abs(np.log(best / sb)) < 0.11, (sb, best)
     ses.close()

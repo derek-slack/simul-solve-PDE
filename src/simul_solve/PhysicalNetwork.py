@@ -107,6 +107,7 @@ class Network:
         self.scattered = []
         self.data_sigma = {}
         self.roughness = {}
+        self.boundary_roughness = {}
         self.defect_shift = {}
         self.scaling = "raw"
         self.initial_conditions = {}
@@ -196,6 +197,38 @@ class Network:
         physics may leave its fine-scale content undetermined (diffusion erases it before any later measurement), and
         the fit is free to put noise there; a neural network avoids this through the smoothness it has built in."""
         self.roughness[state] = float(sigma)
+
+    def set_boundary_roughness(self, state, sigma):
+        """A smoothness prior in time on the values at the Unknown boundaries of a state (one spatial dimension):
+        residuals (b(t_k+1) - b(t_k)) / sqrt(dt) / sigma, so with 'integral' scaling the term is the integral of
+        (db/dt / sigma)^2 over time on each free end (a random-walk prior: sigma is a typical rate of change).
+        Unknown boundary values are then treated like the unobserved initial state: smooth unknown inputs whose prior
+        strength the evidence can choose (gauss_newton.Session.tune)."""
+        st = self.states[state]
+        if len(st.axes_map) != 2:
+            raise NotImplementedError("boundary priors are implemented for one spatial dimension")
+        self.boundary_roughness[state] = float(sigma)
+
+    def _free_sides(self, s):
+        st = self.states[s]
+        out = []
+        for dim, (left, right) in st.bc.items():
+            for pos, cond in ((0, left), (-1, right)):
+                if cond.is_free:
+                    out.append(pos)
+        return out
+
+    def _boundary_prior_residuals(self, X, sigmas=None):
+        """The boundary priors' residuals, one array per (state, free end), in the order of self.boundary_roughness."""
+        out = []
+        dt = self.dt_nodes
+        for s, sigma in self.boundary_roughness.items():
+            sigma = sigmas[s] if sigmas is not None and s in sigmas else sigma
+            for pos in self._free_sides(s):
+                b = X[s][:, pos]
+                db = b[1:] - b[:-1]
+                out.append(db / jnp.sqrt(dt) / sigma if self.scaling == "integral" else db / sigma)
+        return out
 
     def _roughness_residuals(self, X, theta, sigmas=None):
         """sigmas: {state: sigma} overriding the stored prior strengths (they may be traced arrays, so changing them
@@ -400,6 +433,17 @@ class Network:
         ops = Ops(self, t, theta, inputs)
         return {name: st.physics_equation(t, X, theta, inputs, ops) for name, st in self.states.items()}
 
+    def colloc_rhs(self, t, X, theta):
+        """node_rhs for the collocation: at Unknown (free) boundary nodes the slope is zero, since no equation holds
+        there (the Hermite midpoint is then the average of the two ends, and the neighbours' stencils see a value
+        linear in time). The forward solver keeps using node_rhs."""
+        Xd = self.node_rhs(t, X, theta)
+        for s, st in self.states.items():
+            fm = st.free_mask()
+            if fm is not None:
+                Xd[s] = Xd[s] * (1.0 - fm)
+        return Xd
+
     def solve_physics_all(self, X, theta, t=None):
         return self.node_rhs(self.t_nodes if t is None else t, X, self._theta_full(theta))
 
@@ -422,12 +466,12 @@ class Network:
 
         def physics_loss(X, theta, Xdot=None):
             t, dt_nodes = self.t_nodes, self.dt_nodes
-            Xdot = self.node_rhs(t, X, theta) if Xdot is None else Xdot
+            Xdot = self.colloc_rhs(t, X, theta) if Xdot is None else Xdot
             if method == "Hermite-Simpson":
                 tm = 0.5 * (t[1:] + t[:-1])
                 Xm = {s: 0.5 * (x[1:] + x[:-1]) + _bcast(dt_nodes, x[1:]) / 8.0 * (Xdot[s][:-1] - Xdot[s][1:])
                       for s, x in X.items()}
-                Xdot_m = self.node_rhs(tm, Xm, theta)
+                Xdot_m = self.colloc_rhs(tm, Xm, theta)
             total = 0.0
             for s, x in X.items():
                 dt = _bcast(dt_nodes, x[1:])
@@ -539,8 +583,8 @@ class Network:
     def loss_terms(self, x, data=None):
         X, theta = self._flat_to_vec(x)
         theta = self._theta_full(theta)
-        Xdot = self.node_rhs(self.t_nodes, X, theta)
-        rough = self._roughness_residuals(X, theta)
+        Xdot = self.colloc_rhs(self.t_nodes, X, theta)
+        rough = self._roughness_residuals(X, theta) + self._boundary_prior_residuals(X)
         return {
             "prior": sum(jnp.sum(jnp.square(r)) for r in rough) if rough else 0.0,
             "physics": self.physics_error(X, theta, Xdot),
@@ -551,23 +595,23 @@ class Network:
         }
 
     # ----------------------------------------------------------------------- residual form (for Gauss-Newton)
-    def residuals(self, x, data=None, blocks=False, roughness=None, p_weight=None):
+    def residuals(self, x, data=None, blocks=False, roughness=None, p_weight=None, boundary_roughness=None):
         """The loss as one residual vector r, with obj_func(x) == sum(r**2). Every entry depends only on the parameters
         and on the states at two adjacent time rows, kk and kk + 1 (see residual_intervals); the Gauss-Newton solver
         uses this to color the Jacobian. Assumes an observation's value at a time depends only on the states then.
-        roughness: {state: sigma} overriding set_initial_roughness, and p_weight overriding self.p_weight, as
-        arguments (see gauss_newton.Session)."""
+        roughness: {state: sigma} overriding set_initial_roughness, boundary_roughness likewise for
+        set_boundary_roughness, and p_weight overriding self.p_weight, as arguments (see gauss_newton.Session)."""
         X, theta = self._flat_to_vec(x)
         theta = self._theta_full(theta)
         t, nt = self.t_nodes, self.t_nodes.shape[0]
-        Xdot = self.node_rhs(t, X, theta)
+        Xdot = self.colloc_rhs(t, X, theta)
         parts, labels = [], []
         # physics defects
         if self.method == "Hermite-Simpson":
             tm = 0.5 * (t[1:] + t[:-1])
             Xm = {s: 0.5 * (v[1:] + v[:-1]) + _bcast(self.dt_nodes, v[1:]) / 8.0 * (Xdot[s][:-1] - Xdot[s][1:])
                   for s, v in X.items()}
-            Xdot_m = self.node_rhs(tm, Xm, theta)
+            Xdot_m = self.colloc_rhs(tm, Xm, theta)
         for s, v in X.items():
             dt = _bcast(self.dt_nodes, v[1:])
             if self.method == "Hermite-Simpson":
@@ -631,6 +675,9 @@ class Network:
         rough = self._roughness_residuals(X, theta, roughness)
         parts += rough
         labels += ["prior"] * len(rough)
+        brough = self._boundary_prior_residuals(X, boundary_roughness)
+        parts += brough
+        labels += ["bprior"] * len(brough)
         r = jnp.concatenate([jnp.ravel(p) for p in parts])
         if blocks:  # (label, size) of each block, in order: labels physics, boundary, initial, data, prior
             return r, [(lab, int(np.size(p))) for lab, p in zip(labels, parts)]
@@ -675,6 +722,8 @@ class Network:
         for s in self.roughness:
             st = self.states[s]
             out += [np.zeros(int(np.prod(st.grid_shape[1:])), int)] * (len(st.grid_shape) - 1)
+        for s in self.boundary_roughness:
+            out += [np.arange(nt - 1)] * len(self._free_sides(s))
         return np.concatenate(out).astype(int)
 
     def residual_space_anchors(self, data=None):
@@ -720,6 +769,10 @@ class Network:
             out.append(idx[:, 0] + (2 if idx.shape[1] == 4 else 0))
         for s in self.roughness:
             out.append(np.arange(self.states[s].grid_shape[1]))
+        for s in self.boundary_roughness:
+            nx = self.states[s].grid_shape[1]
+            for pos in self._free_sides(s):
+                out.append(np.full(nt - 1, 0 if pos == 0 else nx - 1))
         return np.concatenate(out).astype(int), period
 
     def obj_func(self, x, data=None):
@@ -848,7 +901,8 @@ class StateVariable:
         self.options = dict(state_options or {})
 
     def dirichlet_mask(self):
-        """1 at Dirichlet boundary nodes (spatial shape, broadcast over time), else None."""
+        """1 at Dirichlet and Unknown boundary nodes (no collocation defect there; spatial shape, broadcast over
+        time), else None."""
         spatial = self.grid_shape[1:]
         if not spatial:
             return None
@@ -857,11 +911,27 @@ class StateVariable:
         for dim, (left, right) in self.bc.items():
             idx = [slice(None)] * len(spatial)
             for pos, cond in ((0, left), (-1, right)):
-                if cond.is_dirichlet:
+                if cond.is_dirichlet or cond.is_free:
                     idx[self.axes_map[dim] - 1] = pos
                     mask[tuple(idx)] = 1.0
                     any_d = True
         return jnp.asarray(mask) if any_d else None
+
+    def free_mask(self):
+        """1 at Unknown (free) boundary nodes (spatial shape), else None."""
+        spatial = self.grid_shape[1:]
+        if not spatial:
+            return None
+        mask = np.zeros(spatial)
+        any_f = False
+        for dim, (left, right) in self.bc.items():
+            idx = [slice(None)] * len(spatial)
+            for pos, cond in ((0, left), (-1, right)):
+                if cond.is_free:
+                    idx[self.axes_map[dim] - 1] = pos
+                    mask[tuple(idx)] = 1.0
+                    any_f = True
+        return jnp.asarray(mask) if any_f else None
 
     def __neg__(self): return -self.sym
     def __add__(self, other): return self.sym + other

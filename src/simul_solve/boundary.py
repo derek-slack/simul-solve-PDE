@@ -48,6 +48,7 @@ class BoundaryCondition:
     """Base class. ``ghost`` returns the value one spacing beyond the boundary, shape ``a[..., :1]``."""
 
     is_dirichlet = False
+    is_free = False
 
     def ghost(self, a, side: str, h: float, t, theta, inputs):
         raise NotImplementedError
@@ -61,6 +62,17 @@ class Extrapolate(BoundaryCondition):
         if side == "left":
             return 3.0 * a[..., 0:1] - 3.0 * a[..., 1:2] + a[..., 2:3]
         return 3.0 * a[..., -1:] - 3.0 * a[..., -2:-1] + a[..., -3:-2]
+
+
+class Unknown(Extrapolate):
+    """No boundary condition is known. The boundary node's value is an unknown input (a function of time), not
+    governed by any equation there: its collocation defect is dropped, so the interior physics uses it like a
+    Dirichlet value, and nothing is assumed about the derivatives at the boundary (Extrapolate instead imposes a hidden
+    condition through its ghost node). Pair it with Network.set_boundary_roughness, a smoothness prior in time on the
+    boundary values, else they are fixed by the data alone. In the collocation the node's Hermite slope is zero
+    (the value is linear in time over each interval); in a forward solve it is extrapolated like Extrapolate."""
+
+    is_free = True
 
 
 class Dirichlet(BoundaryCondition):

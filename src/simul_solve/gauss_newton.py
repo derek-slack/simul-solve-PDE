@@ -115,7 +115,8 @@ class SparseJacobian:
         self.n = off
         self.rows_for = {a: np.where(self.kk % 2 == a, self.kk, self.kk + 1) for a in (0, 1)}
         fh = lambda x, h: network.residuals(x, data, roughness=None if h is None else h["roughness"],
-                                           p_weight=None if h is None else h["p_weight"])
+                                           p_weight=None if h is None else h["p_weight"],
+                                           boundary_roughness=None if h is None else h["broughness"])
         self.timing = {k: 0.0 for k in ("jac: tangents (host)", "jac: JVPs (device)", "jac: unpack (host)",
                                          "jac: sparse build (host)")}
         self._f = jax.jit(fh)
@@ -132,6 +133,7 @@ class SparseJacobian:
         if self.hyper is None:
             return None
         return {"roughness": {k: jnp.asarray(v, dtype=float) for k, v in self.hyper["roughness"].items()},
+                "broughness": {k: jnp.asarray(v, dtype=float) for k, v in self.hyper.get("broughness", {}).items()},
                 "p_weight": jnp.asarray(self.hyper["p_weight"], dtype=float)}
 
     def _group_tangents(self, groups):
@@ -363,22 +365,29 @@ class Session:
         self.lin = SPDSolver()
         self.mu = 1e-3
         self.hyper = {"roughness": {s: float(v) for s, v in network.roughness.items()},
+                      "broughness": {s: float(v) for s, v in network.boundary_roughness.items()},
                       "p_weight": float(network.p_weight)}
         self.jac.hyper = self._copy()
         self._rank = {}
 
     def _copy(self):
-        return {"roughness": dict(self.hyper["roughness"]), "p_weight": self.hyper["p_weight"]}
+        return {"roughness": dict(self.hyper["roughness"]), "broughness": dict(self.hyper["broughness"]),
+                "p_weight": self.hyper["p_weight"]}
 
-    def fit(self, x0, roughness=None, p_weight=None, max_iter=50, tol=1e-10, report=None, profile=False):
+    def fit(self, x0, roughness=None, p_weight=None, max_iter=50, tol=1e-10, report=None, profile=False,
+            boundary_roughness=None):
         if roughness:
             self.hyper["roughness"].update({s: float(v) for s, v in roughness.items()})
+        if boundary_roughness:
+            self.hyper["broughness"].update({s: float(v) for s, v in boundary_roughness.items()})
         if p_weight is not None:
             self.hyper["p_weight"] = float(p_weight)
         self.jac.hyper = self._copy()
         self.net.p_weight = self.hyper["p_weight"]  # keep the network consistent with the session
         for s_, v in self.hyper["roughness"].items():
             self.net.roughness[s_] = v
+        for s_, v in self.hyper["broughness"].items():
+            self.net.boundary_roughness[s_] = v
         x, h = levenberg_marquardt(self.net, x0, self.data, max_iter=max_iter, tol=tol, report=report,
                                    profile=profile, jac=self.jac, lin=self.lin, mu0=self.mu)
         self.mu = float(np.clip(h[-1]["mu"], 1e-10, 1e3))
@@ -389,15 +398,17 @@ class Session:
 
     # ------------------------------------------------------------------ pieces of the evidence
     def row_groups(self, x):
-        """{group: row indices} for the roughness prior of each state ('prior:<state>') and for all physics
-        defects ('physics'), and the residual vector at x."""
+        """{group: row indices} for the initial-state prior of each state ('prior:<state>'), its boundary prior
+        ('bprior:<state>') and all physics defects ('physics'), and the residual vector at x."""
         h = self.jac._hyper()
         r, blocks = self.net.residuals(jnp.asarray(x), self.data, blocks=True, roughness=h["roughness"],
-                                       p_weight=h["p_weight"])
-        prior_blocks, physics, off = [], [], 0
+                                       p_weight=h["p_weight"], boundary_roughness=h["broughness"])
+        prior_blocks, bprior_blocks, physics, off = [], [], [], 0
         for lab, n in blocks:
             if lab == "prior":
                 prior_blocks.append(np.arange(off, off + n))
+            elif lab == "bprior":
+                bprior_blocks.append(np.arange(off, off + n))
             elif lab == "physics":
                 physics.append(np.arange(off, off + n))
             off += n
@@ -406,6 +417,12 @@ class Session:
             n_dims = len(self.net.states[s].axes_map) - 1
             groups[f"prior:{s}"] = np.concatenate(prior_blocks[k:k + n_dims])
             k += n_dims
+        k = 0
+        for s in self.net.boundary_roughness:
+            n_sides = len(self.net._free_sides(s))
+            if n_sides:
+                groups[f"bprior:{s}"] = np.concatenate(bprior_blocks[k:k + n_sides])
+            k += n_sides
         if physics:
             groups["physics"] = np.concatenate(physics)
         return groups, np.asarray(r)
@@ -462,9 +479,10 @@ class Session:
         refits on this mesh. Each is the precision of a Gaussian term, and the evidence is stationary when
         precision = (n - gamma) / energy (MacKay's fixed point):
 
-        roughness  the initial-state prior, residuals rho / sigma:  sigma^2 = |rho|^2 / (rank - gamma_R), rank of the
-                   curvature operator, gamma_R = tr(J_R (J^T J)^-1 J_R^T) the prior directions the data and physics
-                   do not determine
+        roughness  the smoothness priors on unobserved inputs, residuals rho / sigma:
+                   sigma^2 = |rho|^2 / (rank - gamma_R), with gamma_R = tr(J_R (J^T J)^-1 J_R^T) the prior directions
+                   the data and physics do not determine; for the initial state (rank of its curvature operator) and
+                   for Unknown boundary values (first differences in time: rank (n_t - 1) per free end)
         physics    p_weight, the precision of the collocation defects c (the model-error level the grid allows):
                    p_weight = (n_c - gamma_c) / |c|^2, n_c the number of defects (Dirichlet-masked ones excluded).
                    Often undetermined: when the states can absorb every defect (gamma_c ~ n_c) the update is 0 / 0,
@@ -482,11 +500,20 @@ class Session:
             if not physics:
                 groups.pop("physics", None)
             if not roughness:
-                groups = {k: v for k, v in groups.items() if not k.startswith("prior:")}
+                groups = {k: v for k, v in groups.items() if not k.startswith(("prior:", "bprior:"))}
             gam, J = self.hat_traces(x, groups, probes=probes, seed=it, exact=exact)
-            info, new_r, new_p = {}, {}, None
+            info, new_r, new_b, new_p = {}, {}, {}, None
             for name, idx in groups.items():
-                if name.startswith("prior:"):
+                if name.startswith("bprior:"):
+                    s = name[7:]
+                    sigma = self.hyper["broughness"][s]
+                    rho2 = float(np.sum((r[idx] * sigma) ** 2))
+                    rank = len(idx)  # first differences in time: full row rank
+                    free = max(rank - gam[name], 1e-3 * rank)
+                    new_b[s] = float(np.clip(np.sqrt(rho2 / free), sigma / max_factor, sigma * max_factor))
+                    info[f"boundary {s}"] = dict(sigma=sigma, sigma_new=new_b[s], gamma=gam[name], rank=rank,
+                                                 rate2=rho2)
+                elif name.startswith("prior:"):
                     s = name[6:]
                     sigma = self.hyper["roughness"][s]
                     rho2 = float(np.sum((r[idx] * sigma) ** 2))
@@ -507,13 +534,17 @@ class Session:
                         free = n_c - gam[name]
                         new_p = float(np.clip(free / max(c2, 1e-300), pw / max_factor, pw * max_factor))
                     info["physics"] = dict(p_weight=pw, p_weight_new=new_p, gamma=gam[name], n=n_c, defects2=c2)
-            olds = [self.hyper["roughness"][s] for s in new_r] + ([self.hyper["p_weight"]] if new_p else [])
-            news = list(new_r.values()) + ([new_p] if new_p else [])
+            olds = ([self.hyper["roughness"][s] for s in new_r] + [self.hyper["broughness"][s] for s in new_b]
+                    + ([self.hyper["p_weight"]] if new_p else []))
+            news = list(new_r.values()) + list(new_b.values()) + ([new_p] if new_p else [])
             change = max([abs(np.log(n / o)) for n, o in zip(news, olds)] or [0.0])
-            x, h = self.fit(x, roughness=new_r or None, p_weight=new_p, max_iter=refit_iter, report=report)
+            x, h = self.fit(x, roughness=new_r or None, p_weight=new_p, max_iter=refit_iter, report=report,
+                            boundary_roughness=new_b or None)
             rec = {k: v for k, v in h[-1].items() if k not in ("timing", "iter", "time")}
             rec.update(iter=it + 1, time=time.time() - t0, refit_iterations=h[-1]["iter"], change=change,
-                       states={k: v for k, v in info.items() if k != "physics"}, physics=info.get("physics"))
+                       states={k: v for k, v in info.items() if k != "physics" and not k.startswith("boundary ")},
+                       boundaries={k[9:]: v for k, v in info.items() if k.startswith("boundary ")},
+                       physics=info.get("physics"))
             hist.append(rec)
             if verbose:
                 parts = []
@@ -522,8 +553,8 @@ class Session:
                         parts.append(f"p_weight {d['p_weight']:.3g} -> {d['p_weight_new']:.3g} "
                                      f"(gamma {d['gamma']:.0f} of {d['n']})")
                     else:
-                        parts.append(f"{k} sigma {d['sigma']:.4g} -> {d['sigma_new']:.4g} "
-                                     f"(gamma {d['gamma']:.1f} of rank {d['rank']})")
+                        parts.append(f"{k if k.startswith('boundary') else k + ' initial'} sigma {d['sigma']:.4g} -> "
+                                     f"{d['sigma_new']:.4g} (gamma {d['gamma']:.1f} of rank {d['rank']})")
                 print(f"    evidence step {it + 1}: " + "; ".join(parts)
                       + f"; refit {h[-1]['iter']} it, {rec['time']:.1f} s", flush=True)
             if change < tol:
