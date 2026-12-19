@@ -736,3 +736,22 @@ def test_two_dimensional_prior_rank_matches_dense():
     dense = int(np.linalg.matrix_rank(np.asarray(jax.jacfwd(rough)(jnp.zeros(63)))))
     assert ses.prior_rank(x, "U") == dense
     ses.close()
+
+
+@pytest.mark.parametrize("time_block", [1, 3])
+def test_block_cg_matches_direct_solve(time_block):
+    """Levenberg-Marquardt with the block-preconditioned CG step reaches the same fit as with the direct solve."""
+    from simul_solve.gauss_newton import levenberg_marquardt
+    out = {}
+    for linear in ("direct", "cg"):
+        net = burgers2d_net(11, 9)
+        rng = np.random.default_rng(2)
+        x0 = net._vec_to_flat({"U": 0.3 + 0.01 * rng.normal(size=(5, 11, 9)),
+                               "V": 0.1 + 0.01 * rng.normal(size=(5, 11, 9))}, {"nu": 0.05})
+        x, hist = levenberg_marquardt(net, x0, max_iter=40, tol=1e-14, linear=linear, time_block=time_block,
+                                      cg_rtol=1e-10)
+        out[linear] = (np.asarray(x), hist[-1]["loss"], hist[-1].get("timing", {}).get("cg_iterations"))
+    assert np.isclose(out["cg"][1], out["direct"][1], rtol=1e-6), (out["cg"][1], out["direct"][1])
+    states_cg, states_dir = out["cg"][0][1:], out["direct"][0][1:]  # the random data leave nu unidentifiable
+    assert np.max(np.abs(states_cg - states_dir)) < 1e-3, np.max(np.abs(states_cg - states_dir))
+    assert out["cg"][2] and max(out["cg"][2]) < 2000

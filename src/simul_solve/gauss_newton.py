@@ -92,6 +92,62 @@ class SPDSolver:
             self.solver.free_memory(everything=True)
 
 
+class BlockCG:
+    """The damped Gauss-Newton step (J^T J + mu D) dx = -g by preconditioned conjugate gradients, without factoring
+    the whole matrix: products with J^T J are two sparse products with J, and the preconditioner is block-Jacobi over
+    blocks of `time_block` consecutive time rows (all states, all spatial nodes of those rows) plus one dense block
+    for the parameters. Each block is factored on its own (SuperLU), independently of the others, so the cost grows
+    like the number of blocks times a small spatial factorization, not like a factorization of the full
+    space-time system. CG stops at relative residual `rtol` (an inexact Newton step: the Levenberg-Marquardt
+    acceptance test guards it)."""
+
+    def __init__(self, jac, time_block=4, rtol=1e-6, max_iter=2000):
+        self.jac, self.time_block, self.rtol, self.max_iter = jac, time_block, rtol, max_iter
+        self.iterations = []
+        nt = jac.blocks[0][2]
+        self.groups = []
+        for k0 in range(0, nt, time_block):
+            idx = [off + np.arange(k0, min(k0 + time_block, nt))[:, None] * nsp + np.arange(nsp)[None, :]
+                   for _, off, nt_, nsp, _S in jac.blocks]
+            self.groups.append(np.concatenate([i.ravel() for i in idx]))
+        self.params = np.arange(jac.n_p)
+
+    def prepare(self, J):
+        """Per Gauss-Newton iteration: the pieces that do not depend on the damping."""
+        self.J = J.tocsr()
+        self.JT = self.J.T.tocsr()
+        Jc = self.J.tocsc()
+        self.d = np.asarray(self.J.multiply(self.J).sum(axis=0)).ravel()
+        self.d = np.maximum(self.d, 1e-12 * self.d.max())
+        self.blocks = [(Jc[:, g].T @ Jc[:, g]).tocsc() for g in self.groups]
+        Jp = Jc[:, self.params].toarray()
+        self.App = Jp.T @ Jp
+        return self.d
+
+    def solve(self, b, mu):
+        n = self.J.shape[1]
+        d = self.d
+        factors = [spla.splu((B + sps.diags(mu * d[g])).tocsc(), permc_spec="COLAMD")
+                   for B, g in zip(self.blocks, self.groups)]
+        Pinv = np.linalg.inv(self.App + np.diag(mu * d[self.params])) if self.params.size else None
+
+        def prec(v):
+            z = np.empty_like(v)
+            for lu, g in zip(factors, self.groups):
+                z[g] = lu.solve(v[g])
+            if Pinv is not None:
+                z[self.params] = Pinv @ v[self.params]
+            return z
+
+        A = spla.LinearOperator((n, n), matvec=lambda v: self.JT @ (self.J @ v) + mu * d * v, dtype=float)
+        M = spla.LinearOperator((n, n), matvec=prec, dtype=float)
+        count = [0]
+        y, info = spla.cg(A, b, rtol=self.rtol, maxiter=self.max_iter, M=M,
+                          callback=lambda _: count.__setitem__(0, count[0] + 1))
+        self.iterations.append(count[0])
+        return y
+
+
 class SparseJacobian:
     def __init__(self, network, data=None, batch=64, space_coloring=True):
         """The residual and JVP functions are compiled with the hyperparameters as an argument (self.hyper:
@@ -226,11 +282,14 @@ class SparseJacobian:
 
 
 def levenberg_marquardt(network, x0, data=None, max_iter=100, tol=1e-10, report=None, verbose=False, batch=64,
-                        time_limit=None, space_coloring=True, profile=False, jac=None, lin=None, mu0=1e-3):
+                        time_limit=None, space_coloring=True, profile=False, jac=None, lin=None, mu0=1e-3,
+                        linear="direct", time_block=4, cg_rtol=1e-6):
     """Minimize sum(r**2). Stops when the relative decrease of the loss and the relative step are both below tol, or
     after max_iter Jacobians. report(x) -> dict is recorded with wall time after each accepted step.
     profile: time each part of the iteration (setup, residuals, Jacobian pieces, normal equations, linear solves,
     report) and print the split at the end; it is also returned in the last history entry under 'timing'.
+    linear: 'direct' (sparse Cholesky of J^T J + mu D, PARDISO) or 'cg' (BlockCG: conjugate gradients with a
+    block-Jacobi preconditioner over `time_block` time rows; no factorization of the full system, for large grids).
     jac, lin, mu0: a SparseJacobian, an SPDSolver and a starting damping to reuse from an earlier call (see Session);
     by default new ones are made. The last history entry holds the final damping under 'mu'.
     Returns (x, history)."""
@@ -241,9 +300,10 @@ def levenberg_marquardt(network, x0, data=None, max_iter=100, tol=1e-10, report=
     for k in T:
         T[k] = 0.0
     T.update({"setup (coloring, first residual + compile)": 0.0, "residuals": 0.0, "normal equations (J^T J, host)": 0.0,
-              "linear solves (PARDISO, host)": 0.0, "report": 0.0})
+              "linear solves (host)": 0.0, "report": 0.0})
     n_solves, n_res = 0, 0
     lin = SPDSolver() if own_lin else lin
+    cg = BlockCG(jac, time_block=time_block, rtol=cg_rtol) if linear == "cg" else None
     J = None
     t0 = time.time()
     x = np.asarray(x0, dtype=float)
@@ -256,22 +316,26 @@ def levenberg_marquardt(network, x0, data=None, max_iter=100, tol=1e-10, report=
         J = jac(x)
         tt = time.perf_counter()
         g = J.T @ r
-        A = (J.T @ J).tocsr()
-        d = A.diagonal()
-        d = np.maximum(d, 1e-12 * d.max())
+        if cg is None:
+            A = (J.T @ J).tocsr()
+            d = A.diagonal()
+            d = np.maximum(d, 1e-12 * d.max())
+        else:
+            d = cg.prepare(J)  # diagonal time blocks of J^T J only
         T["normal equations (J^T J, host)"] += time.perf_counter() - tt
         accepted = False
         for _ in range(30):
             tt = time.perf_counter()
-            dx = lin.solve(A + sps.diags(mu * d), -g)
-            T["linear solves (PARDISO, host)"] += time.perf_counter() - tt
+            dx = lin.solve(A + sps.diags(mu * d), -g) if cg is None else cg.solve(-g, mu)
+            T["linear solves (host)"] += time.perf_counter() - tt
             n_solves += 1
             tt = time.perf_counter()
             r_new = np.asarray(jac.f(x + dx))
             T["residuals"] += time.perf_counter() - tt
             n_res += 1
             cost_new = float(r_new @ r_new)
-            pred = -(2 * g @ dx + dx @ (A @ dx))
+            Jdx = J @ dx
+            pred = -(2 * g @ dx + Jdx @ Jdx)
             rho = (cost - cost_new) / pred if pred > 0 else -1.0
             if rho > 0 and np.isfinite(cost_new):
                 accepted = True
@@ -297,12 +361,13 @@ def levenberg_marquardt(network, x0, data=None, max_iter=100, tol=1e-10, report=
     hist[-1]["mu"] = mu
     total = time.time() - t0 + T["setup (coloring, first residual + compile)"]
     timing = dict(T, total=total, iterations=hist[-1]["iter"], linear_solves=n_solves, residual_evals=n_res,
-                  pardiso_analyses=lin.analyses,
+                  pardiso_analyses=lin.analyses, cg_iterations=list(cg.iterations) if cg else None,
                   unknowns=int(jac.n), jacobian_nnz=int(J.nnz) if J is not None else 0)
     hist[-1]["timing"] = timing
     if profile:
         known = sum(v for k, v in T.items())
-        print(f"    profile: {timing['iterations']} iterations, {n_solves} linear solves ({lin.analyses} analyses), "
+        solver = (f"CG iterations per solve {cg.iterations}" if cg else f"{lin.analyses} analyses")
+        print(f"    profile: {timing['iterations']} iterations, {n_solves} linear solves ({solver}), "
               f"{jac.n} unknowns, "
               f"J nnz {timing['jacobian_nnz']}, total {total:.2f} s", flush=True)
         for k, v in sorted(T.items(), key=lambda kv: -kv[1]):
