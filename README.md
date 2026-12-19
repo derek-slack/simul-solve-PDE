@@ -14,7 +14,8 @@ objective combines
 
 weighted by `p_weight`, `d_weight`, `bc_weight` and `ic_weight` (all 1 by default). Spatial derivatives are
 second-order central differences; boundary conditions supply the ghost values beyond each end of the grid.
-Everything is JAX, and the fit runs inside `jax.lax.while_loop` with optax L-BFGS.
+Everything is JAX. The default solver is Gauss–Newton (Levenberg–Marquardt) with an exact sparse Jacobian; optax
+L-BFGS is also available.
 
 `Network` holds the physics (states, parameters, equations, conditions, data). `Mesh` holds the discretization:
 physics grids, each state's data grid, and the interpolation between them.
@@ -36,8 +37,40 @@ or, for development, from a local checkout (edits take effect without reinstalli
 pip install -e ".[forward]"
 ```
 
-Dependencies are jax, optax, sympy and numpy. The extra `forward` adds diffrax for the forward solver; `test` adds
+Dependencies are jax, optax, sympy, numpy and scipy. The extra `forward` adds diffrax for the forward solver; `test` adds
 pytest; `examples` adds matplotlib and scipy. For a GPU, install the CUDA build of jax first.
+
+## Quick start
+
+Declare the states and their grids, the parameters to estimate, the equations and the data, then fit:
+
+```python
+import jax
+jax.config.update("jax_enable_x64", True)          # float64: the fits assume it
+import numpy as np
+from simul_solve import Network, Dirichlet, Neumann
+
+net = Network()
+U = net.add_state('U', t=(0, 0.5, 41), z=(0, 1, 21))           # (lo, hi, n) or an array of node coordinates
+net.create_parameters(['D'], transforms={'D': 'log'})           # estimated; the optimizer works on log D
+net.set_physics_equation('U', lambda: net.parameters['D'] * U.derivative['zz'])
+net.set_boundary_condition('U', 'z', (Dirichlet(0.0), Neumann(0.0)))
+net.set_initial_condition('U', np.sin(np.pi * np.linspace(0, 1, 21) / 2))
+net.add_scattered_data('U', {'t': t_obs, 'z': z_obs}, u_obs, sigma=1e-3)   # measurements at any points
+net.discretize(scaling='integral')                              # grid-independent loss terms
+net.p_weight = net.bc_weight = net.ic_weight = 1e6              # hold the equations and conditions tightly
+
+res = net.fit(net.pack({'U': 0.5}, {'D': 0.3}))                 # starting states and parameter values
+res.parameters        # {'D': 0.5003}, in physical units
+res.states['U']       # the fitted field on the grid, time first
+res.converged, res.stop, res.iterations
+res.evaluate(t, {'z': z})   # the solution anywhere inside the grid
+res.diagnostics()     # parameter standard deviations and a misfit check (with true noise sigmas)
+```
+
+The grid is built from the states on first use. `net.fit` uses Gauss–Newton by default (and calls `discretize()` if
+you have not). Set the scaling and weights as above: with the defaults ('raw' scaling, every weight 1) the physics is
+too weak a penalty here, and the states simply follow the data. The rest of this README covers the full interface.
 
 ## Defining a problem
 
@@ -72,7 +105,7 @@ over `Data Min Max`. `'Custom'` takes coordinates:
 ```python
 Mesh({'spacing': 'Custom'}).build_from_network(
     net,
-    custom_spacing_physics={'t': t_nodes},                  # time may be non-uniform; space must be uniform
+    custom_spacing_physics={'t': t_nodes},                  # time spaced freely; space uniform or smoothly stretched
     custom_spacing_data={'U': {'t': t_sensor, 'z': z_sensor}})
 ```
 
@@ -129,15 +162,21 @@ Hermite–Simpson collocates.
 
 ```python
 net.discretize()                                    # 'Hermite-Simpson' (default) or 'trapezoid'
-x0 = ForwardSolver(net).initial_guess({'D': 0.3})   # forward-solved states as the starting point
-solver = Solver(net, 'l-bfgs', {'maxiter': 5000, 'atol': 1e-12})
-p = solver.fit(x0, {'U': u_data})                   # state data on its data grid
-X, theta = net._flat_to_vec(p)                      # theta in physical units
-net.loss_terms(p, {'U': u_data})                    # each term at the solution
+x0 = ForwardSolver(net).initial_guess({'D': 0.3})   # forward-solved states as the starting point (or net.pack)
+res = net.fit(x0, {'U': u_data})                    # state data on its data grid; Gauss-Newton by default
+res.parameters, res.states                          # physical units / arrays on the grid (net.unpack(res.x))
+res.terms                                           # each loss term at the solution
 ```
 
-`solver.result` records iterations, final gradient norm and loss. If `iterations` equals `maxiter`, the fit has not
-converged; large `d_weight`/`p_weight` ratios make the problem harder for L-BFGS.
+Options go to the solver: `net.fit(x0, max_iter=50, tol=1e-12, verbose=True, time_limit=600)` for Gauss–Newton
+(`simul_solve.gauss_newton.levenberg_marquardt`), or `net.fit(x0, method='l-bfgs', maxiter=5000, atol=1e-12)`.
+`res.stop` says why the solver stopped: `'converged'`, `'max_iter'`, `'time_limit'`, or `'no_decrease'` (no damped
+step lowered the loss: usually the floating-point floor at a minimum, otherwise a sign of a wrong Jacobian). L-BFGS
+needs thousands of iterations on collocation problems where Gauss–Newton needs tens.
+
+`net.pack(states, parameters)` and `net.unpack(x)` convert between the decision vector and named values; `pack`
+broadcasts a constant or a single spatial profile to the whole grid. The older `Solver(net, method, options).fit(x0)`
+still works.
 
 ### Refining the grid from the solution
 

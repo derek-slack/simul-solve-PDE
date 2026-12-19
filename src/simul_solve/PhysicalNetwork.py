@@ -75,7 +75,7 @@ class Ops:
         for dim, order in Counter(dims).items():
             axis = state.axes_map[dim]
             left, right = as_pair(bc[dim]) if dim in bc else state.bc[dim]
-            g = self.net.mesh.grid[dim]
+            g = self.net._require_mesh().grid[dim]
             a = jnp.moveaxis(out, axis, -1)
             if g["uniform"]:
                 h = g["spacing"]
@@ -114,6 +114,7 @@ class Network:
         self.operators = {}
         self.states_map = None
         self.mesh = None
+        self._grid_coords = {}  # node coordinates given to add_state, used when the grid is built
         self.p_weight, self.d_weight, self.bc_weight, self.ic_weight = 1.0, 1.0, 1.0, 1.0
         self._set_options(options_dict or {})
 
@@ -130,6 +131,9 @@ class Network:
         dim_options: per state, a list of per-dimension dicts ({'Num PLP': ..., 'Num DLP': ...}); a flat list of
         per-dimension dicts shared by every state is also accepted.
         """
+        if self.mesh is not None:
+            raise RuntimeError("the grid is already built: add every state before setting the grid or adding data "
+                               "that depends on it (scattered data, priors)")
         if hasattr(self, "states"):
             warnings.warn("State vectors already created, new states will be appended to the existing vector")
             states, states_map = self.states, self.states_map
@@ -145,6 +149,37 @@ class Network:
             states[st] = StateVariable(st, dimensions_list[i], min_max[i], state_options[i], opts)
             states_map[st] = start + i
         self.states, self.states_map = states, states_map
+
+    def add_state(self, name, t, **space):
+        """Add one state on a physics grid: the short form of create_states for the usual case.
+
+            net.add_state('U', t=(0, 1, 100), x=(-1, 1, 257))
+            net.add_state('V', t=t_nodes, x=np.tanh(np.linspace(-2, 2, 129)) / np.tanh(2))
+
+        Each dimension is a tuple (lo, hi, n) for n evenly spaced nodes, or an array of node coordinates (a list or
+        array; time may be spaced freely, a spatial dimension must be a smooth stretching as from equidistribute()).
+        Time comes first; the spatial dimensions keep the order given. States that share a dimension must give it
+        the same nodes. The grid is built on first use, so data, priors and conditions can be added straight after;
+        call set_grid() yourself only to build it early. For data on a regular data grid ('Num DLP', 'Data Min Max')
+        use create_states; for measurements at arbitrary points use add_scattered_data."""
+        dims, min_max, dim_opts, coords = ["t"], [], [], {}
+        for d, spec in [("t", t)] + list(space.items()):
+            if d != "t" and d in dims:
+                raise ValueError(f"state '{name}': dimension '{d}' given twice")
+            c = _node_coords(name, d, spec)
+            if d in self._grid_coords and not (c.shape == self._grid_coords[d].shape
+                                               and np.allclose(c, self._grid_coords[d])):
+                raise ValueError(f"state '{name}': dimension '{d}' has different nodes from an earlier state")
+            coords[d] = c
+            if d != "t":
+                dims.append(d)
+            min_max.append([float(c[0]), float(c[-1])])
+            dim_opts.append({"Num PLP": int(c.size)})
+        with warnings.catch_warnings():  # appending states one at a time is this method's normal use
+            warnings.simplefilter("ignore")
+            self.create_states([name], [dims], [min_max], [{"Num PLP": coords["t"].size, "Num DLP": 0}], [dim_opts])
+        self._grid_coords.update(coords)
+        return self.states[name]
 
     def create_parameters(self, names, transforms=None):
         """Parameters to estimate. ``transforms`` maps a name to a Transform, 'log', 'logit' or ('bounded', lo, hi)."""
@@ -244,7 +279,7 @@ class Network:
                 if self.scaling == "integral":
                     out.append(jnp.ravel(jnp.sqrt(self._space_weights(s)) * d2 / sigma))
                 else:
-                    out.append(jnp.ravel(self.mesh.grid[dim]["spacing"] ** 2 * d2 / sigma))
+                    out.append(jnp.ravel(self._require_mesh().grid[dim]["spacing"] ** 2 * d2 / sigma))
         return out
 
     # ------------------------------------------------------------ exact physics: augmented Lagrangian
@@ -345,7 +380,8 @@ class Network:
         'Num PLP' each state was created with. A spatial dimension may be non-uniform (a stretched grid, see Ops.d):
         its nodes must be a smooth function of a uniform index, as from equidistribute(). Time nodes may be spaced
         freely (place_time_nodes). Call it before adding data, priors and boundary conditions that depend on the
-        grid, and before discretize()."""
+        grid, and before discretize(). Nodes given to add_state are used for dimensions left out of coords."""
+        coords = {**self._grid_coords, **(coords or {})}
         if coords:
             for st in self.states.values():
                 for d, dim in st.dimensions.items():
@@ -363,8 +399,11 @@ class Network:
             raise RuntimeError("build a Mesh first (Mesh(...).build_from_network(network))")
 
     def _require_mesh(self):
+        """The mesh, built now (set_grid) if it has not been: the grid follows from the states' nodes."""
         if self.mesh is None:
-            raise RuntimeError("no mesh: call Mesh(...).build_from_network(network) or network.set_grid()")
+            if not getattr(self, "states", None):
+                raise RuntimeError("no states yet: add them first (add_state or create_states)")
+            self.set_grid()
         return self.mesh
 
     @property
@@ -516,7 +555,7 @@ class Network:
                             w = _bcast(jnp.asarray(_trapz_weights(np.asarray(t))), r2)
                             for d2 in st.bc:
                                 if d2 != dim:
-                                    w = w * self.mesh.grid[d2]["spacing"]
+                                    w = w * self._require_mesh().grid[d2]["spacing"]
                             r2 = r2 * w
                         total = total + jnp.sum(r2)
         return total
@@ -539,7 +578,7 @@ class Network:
         st = self.states[s]
         w = np.ones(())
         for dim in list(st.axes_map)[1:]:
-            w = np.multiply.outer(w, _trapz_weights(np.asarray(self.mesh.grid[dim]["coords"])))
+            w = np.multiply.outer(w, _trapz_weights(np.asarray(self._require_mesh().grid[dim]["coords"])))
         return jnp.asarray(w)
 
     def data_error(self, X_dict, data_dict):
@@ -744,7 +783,7 @@ class Network:
                             w = _bcast(jnp.asarray(_trapz_weights(np.asarray(t))), r)
                             for d2 in st.bc:
                                 if d2 != dim:
-                                    w = w * self.mesh.grid[d2]["spacing"]
+                                    w = w * self._require_mesh().grid[d2]["spacing"]
                             r = r * jnp.sqrt(w)
                         labels.append("boundary")
                         parts.append(jnp.sqrt(self.bc_weight) * r.ravel())
@@ -900,6 +939,70 @@ class Network:
                 + self.ic_weight * L["initial"] + L["prior"])
 
     # --------------------------------------------------------------------------------- packing
+    def unpack(self, x):
+        """Decision vector -> (states, parameters): each state as a NumPy array on the physics grid (time axis
+        first) and each parameter as a float in physical units (transforms undone). The inverse of pack()."""
+        X, theta = self._flat_to_vec(jnp.asarray(x))
+        return {k: np.asarray(v) for k, v in X.items()}, {k: float(v) for k, v in theta.items()}
+
+    def pack(self, states=None, parameters=None):
+        """(states, parameters in physical units) -> the decision vector, e.g. a starting point for fit().
+
+        Every parameter needs a value. A state may be an array on its grid or anything that broadcasts to it (a
+        constant, or one spatial profile for every time); states left out start at zero."""
+        self._require_mesh()
+        parameters = parameters or {}
+        missing = [p for p in self.parameters if p not in parameters]
+        if missing:
+            raise ValueError(f"no starting value for parameters {missing}")
+        unknown = [p for p in parameters if p not in self.parameters]
+        if unknown:
+            raise ValueError(f"{unknown} are not parameters to estimate (constants go to set_constants)")
+        X = {}
+        for name, st in self.states.items():
+            v = np.asarray((states or {}).get(name, 0.0), dtype=float)
+            try:
+                X[name] = np.broadcast_to(v, st.grid_shape)
+            except ValueError:
+                raise ValueError(f"state '{name}': shape {v.shape} does not fit its grid {st.grid_shape}") from None
+        return self._vec_to_flat(X, parameters)
+
+    @property
+    def n_unknowns(self):
+        """Length of the decision vector: the parameters, then every state node."""
+        self._require_mesh()
+        return len(self.parameters) + sum(st.n_points for st in self.states.values())
+
+    def fit(self, x0, data=None, method="gauss-newton", **options):
+        """Estimate the states and parameters, starting from x0 (a decision vector: pack(), or
+        ForwardSolver.initial_guess). data: gridded state data {state: array}, as in create_states; scattered data
+        and observations are already part of the network.
+
+        method 'gauss-newton' (the default; Levenberg-Marquardt with a sparse Jacobian) takes the options of
+        gauss_newton.levenberg_marquardt: max_iter (100), tol (1e-10), verbose, time_limit, linear, ... 'l-bfgs'
+        (optax) takes maxiter (10000) and atol (gradient-norm tolerance, 1e-6), and is much slower on collocation
+        problems. If discretize() was not called, the default discretization (Hermite-Simpson, raw scaling) is used.
+        Returns a FitResult."""
+        if getattr(self, "method", None) is None:
+            self.discretize()
+        if jnp.asarray(1.0).dtype != jnp.float64:
+            warnings.warn("JAX is computing in float32: fits are less accurate and may stop early. Call "
+                          "jax.config.update('jax_enable_x64', True) at the start of the script.", stacklevel=2)
+        x0 = jnp.asarray(x0)
+        if x0.shape != (self.n_unknowns,):
+            raise ValueError(f"x0 has shape {x0.shape}; this network has {self.n_unknowns} unknowns (use pack())")
+        if method == "gauss-newton":
+            from .gauss_newton import levenberg_marquardt
+            x, hist = levenberg_marquardt(self, x0, data, **options)
+            stop = hist[-1]["stop"]
+            return FitResult(self, x, data, method, hist[-1]["iter"], stop, hist)
+        if method == "l-bfgs":
+            solver = Solver(self, "l-bfgs", options)
+            x = solver.fit(x0, data)
+            stop = "converged" if solver.result["iterations"] < solver.max_iter else "max_iter"
+            return FitResult(self, x, data, method, solver.result["iterations"], stop, [solver.result])
+        raise ValueError(f"method must be 'gauss-newton' or 'l-bfgs', not {method!r}")
+
     def _flat_to_vec(self, x):
         """Decision vector -> (states, parameters in physical units). Parameters come first, then the states."""
         theta, ind = {}, 0
@@ -994,6 +1097,61 @@ def place_time_nodes(t, residual, n, share=0.5, max_ratio=2.0, order=3):
     Mc = 1.0 + beta * (rho / mean if mean > 0 else 0.0)
     cum = np.concatenate([[0.0], np.cumsum(Mc * dt)])
     return _equidistribute(t, cum, n, max_ratio)
+
+
+def _node_coords(state, dim, spec):
+    """add_state's dimension spec -> node coordinates: a tuple (lo, hi, n), or an array of coordinates."""
+    if isinstance(spec, tuple):
+        if len(spec) != 3 or int(spec[2]) != spec[2]:
+            raise ValueError(f"state '{state}', dimension '{dim}': a tuple must be (lo, hi, n); pass node "
+                             f"coordinates as a list or array")
+        lo, hi, n = float(spec[0]), float(spec[1]), int(spec[2])
+        if n < 2 or not hi > lo:
+            raise ValueError(f"state '{state}', dimension '{dim}': need hi > lo and n >= 2, got {spec}")
+        return np.linspace(lo, hi, n)
+    c = np.asarray(spec, dtype=float)
+    if c.ndim != 1 or c.size < 2 or np.any(np.diff(c) <= 0):
+        raise ValueError(f"state '{state}', dimension '{dim}': node coordinates must be a 1-D increasing array")
+    return c
+
+
+class FitResult:
+    """The outcome of Network.fit.
+
+    x           the decision vector (pass it to pack/unpack, evaluate, transfer, or as the next x0)
+    states      {state: array on the physics grid, time first}
+    parameters  {parameter: value in physical units}
+    loss        the objective at x; terms: its parts, as Network.loss_terms (physics, boundary and initial
+                before their weights)
+    converged   whether the solver's own stopping test was met; stop says why it stopped: 'converged',
+                'max_iter', 'time_limit', or 'no_decrease' (no damped step lowered the loss: usually the
+                floating-point floor at a minimum, otherwise a sign of a wrong Jacobian)
+    iterations, history, method
+    """
+
+    def __init__(self, network, x, data, method, iterations, stop, history):
+        self.network, self.data, self.method = network, data, method
+        self.x = np.asarray(x)
+        self.iterations, self.stop, self.converged, self.history = int(iterations), stop, stop == "converged", history
+        self.states, self.parameters = network.unpack(self.x)
+        xj = jnp.asarray(self.x)
+        self.loss = float(network.obj_func(xj, data))
+        self.terms = {k: float(v) for k, v in network.loss_terms(xj, data).items()}
+
+    def evaluate(self, t=None, coords=None):
+        """The fitted states at any times and spatial points inside the grid (Network.evaluate)."""
+        return self.network.evaluate(self.x, t, coords)
+
+    def diagnostics(self, **options):
+        """Parameter standard deviations and the misfit check (gauss_newton.diagnostics); meaningful when every
+        data sigma is the true noise level."""
+        from .gauss_newton import diagnostics
+        return diagnostics(self.network, self.x, self.data, **options)
+
+    def __repr__(self):
+        params = ", ".join(f"{k}={v:.6g}" for k, v in self.parameters.items())
+        return (f"FitResult({self.method}, {self.stop} after {self.iterations} iterations, loss {self.loss:.6g}"
+                + (f", {params}" if params else "") + ")")
 
 
 def _trapz_weights(x):
@@ -1120,7 +1278,7 @@ class Mesh:
 
     spacing 'Regular': linspace over each dimension's 'Physics Min Max' ('Num PLP' nodes) and, per state, over its
     'Data Min Max' ('Num DLP' points). 'Custom': coordinates given as arrays,
-        custom_spacing_physics = {dim: array}                       (time may be non-uniform; space must be uniform)
+        custom_spacing_physics = {dim: array}                       (time spaced freely; space uniform or smoothly stretched)
         custom_spacing_data = {state: {dim: array}} or {dim: array} (the latter applies to every state with data)
     Dimensions missing from the custom dicts fall back to 'Regular'.
 
@@ -1138,6 +1296,10 @@ class Mesh:
         self.options = options
 
     def build_from_network(self, network, custom_spacing_physics=None, custom_spacing_data=None):
+        if network.scattered:
+            raise RuntimeError("the grid must be set before add_scattered_data: the data's interpolation stencils "
+                               "are computed from the grid nodes. For a new grid, build a new Network "
+                               "(see refine and Network.transfer)")
         cp = custom_spacing_physics if custom_spacing_physics is not None else self.options.get("Physics Spacing")
         cd = custom_spacing_data if custom_spacing_data is not None else self.options.get("Data Spacing")
         self._create_spacing_dict(network, cp, cd)
@@ -1271,6 +1433,7 @@ class Solver:
         self.obj_func = network.obj_func
 
     def _set_options(self, options_dict):
+        self._given = dict(options_dict)  # what the caller set, so each method can apply its own defaults
         options = {"atol": 1e-6, "maxiter": 10000}
         options.update(options_dict)  # the caller's settings win over the defaults
         self.options = options
@@ -1282,11 +1445,11 @@ class Solver:
         gauss_newton.py) uses options maxiter (default 100 there) and atol as its relative tolerance."""
         if self.method == "gauss-newton":
             from .gauss_newton import levenberg_marquardt
-            x, hist = levenberg_marquardt(self.network, x0, data, max_iter=self.options.get("maxiter", 100),
-                                          tol=self.options.get("atol", 1e-10),
-                                          verbose=self.options.get("verbose", False))
+            x, hist = levenberg_marquardt(self.network, x0, data, max_iter=self._given.get("maxiter", 100),
+                                          tol=self._given.get("atol", 1e-10),
+                                          verbose=self._given.get("verbose", False))
             self.history = hist
-            self.result = {"iterations": hist[-1]["iter"], "loss": hist[-1]["loss"]}
+            self.result = {"iterations": hist[-1]["iter"], "loss": hist[-1]["loss"], "stop": hist[-1]["stop"]}
             return jnp.asarray(x)
         import optax.tree
         fun = lambda x: self.obj_func(x, data)

@@ -344,8 +344,9 @@ def levenberg_marquardt(network, x0, data=None, max_iter=100, tol=1e-10, report=
     block-Jacobi preconditioner over `time_block` time rows and a coarse-grid correction coarsened by `coarsen` in
     space; no factorization of the full system, for large grids).
     jac, lin, mu0: a SparseJacobian, an SPDSolver and a starting damping to reuse from an earlier call (see Session);
-    by default new ones are made. The last history entry holds the final damping under 'mu'.
-    Returns (x, history)."""
+    by default new ones are made. The last history entry holds the final damping under 'mu' and why the loop
+    ended under 'stop': 'converged', 'max_iter', 'time_limit', or 'no_decrease' (30 damped steps in a row failed
+    to lower the loss). Returns (x, history)."""
     t_setup = time.perf_counter()
     own_jac, own_lin = jac is None, lin is None
     jac = SparseJacobian(network, data, batch, space_coloring) if own_jac else jac
@@ -365,6 +366,7 @@ def levenberg_marquardt(network, x0, data=None, max_iter=100, tol=1e-10, report=
     cost = float(r @ r)
     hist = [dict(iter=0, time=0.0, loss=cost, **(report(x) if report else {}))]
     mu, nu = mu0, 2.0
+    stop = "max_iter"
     for it in range(1, max_iter + 1):
         J = jac(x)
         tt = time.perf_counter()
@@ -395,6 +397,7 @@ def levenberg_marquardt(network, x0, data=None, max_iter=100, tol=1e-10, report=
                 break
             mu, nu = mu * nu, nu * 2
         if not accepted:
+            stop = "no_decrease"
             break
         rel_decrease = (cost - cost_new) / max(cost, 1e-300)
         rel_step = np.linalg.norm(dx) / (np.linalg.norm(x) + 1e-300)
@@ -407,11 +410,16 @@ def levenberg_marquardt(network, x0, data=None, max_iter=100, tol=1e-10, report=
         if verbose:
             print(f"    LM {it}: loss {cost:.6e}, mu {mu:.1e}, step {rel_step:.1e}, {hist[-1]['time']:.1f} s",
                   flush=True)
-        if (rel_decrease < tol and rel_step < np.sqrt(tol)) or (time_limit and hist[-1]["time"] > time_limit):
+        if rel_decrease < tol and rel_step < np.sqrt(tol):
+            stop = "converged"
+            break
+        if time_limit and hist[-1]["time"] > time_limit:
+            stop = "time_limit"
             break
     if own_lin:
         lin.close()
     hist[-1]["mu"] = mu
+    hist[-1]["stop"] = stop
     total = time.time() - t0 + T["setup (coloring, first residual + compile)"]
     timing = dict(T, total=total, iterations=hist[-1]["iter"], linear_solves=n_solves, residual_evals=n_res,
                   pardiso_analyses=lin.analyses, cg_iterations=list(cg.iterations) if cg else None,
