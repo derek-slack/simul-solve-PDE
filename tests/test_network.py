@@ -7,7 +7,7 @@ import jax
 jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp  # noqa: E402
 
-from simul_solve.PhysicalNetwork import Mesh, Network, Ops, Solver, equidistribute  # noqa: E402
+from simul_solve.PhysicalNetwork import Mesh, Network, Ops, Solver, equidistribute, place_time_nodes  # noqa: E402
 from simul_solve.boundary import Dirichlet, Extrapolate, Neumann, Periodic, Unknown  # noqa: E402
 from simul_solve import transforms as tr  # noqa: E402
 
@@ -755,3 +755,50 @@ def test_block_cg_matches_direct_solve(time_block, coarsen):
     states_cg, states_dir = out["cg"][0][1:], out["direct"][0][1:]  # the random data leave nu unidentifiable
     assert np.max(np.abs(states_cg - states_dir)) < 1e-3, np.max(np.abs(states_cg - states_dir))
     assert out["cg"][2] and max(out["cg"][2]) < 2000
+
+
+# ----------------------------------------------------------------------------------------------- time adaptivity
+def decay_net(t_nodes):
+    net = Network()
+    net.create_states(["U"], [["t", "z"]], [[[0.0, 2.0], [0.0, 1.0]]], [{"Num PLP": len(t_nodes), "Num DLP": 0}],
+                      [[{"Num PLP": len(t_nodes)}, {"Num PLP": 5}]])
+    net.set_grid({"t": np.asarray(t_nodes)})
+    net.set_physics_equation("U", lambda t, X, th, u, ops: -(1 + 3 * t[:, None] ** 2) * X["U"])
+    net.discretize()
+    return net
+
+
+def test_collocation_error_is_the_physics_residual_and_third_order():
+    """For the exact solution of u_t = -(1 + 3 t^2) u the residual left by the Hermite cubic between the collocation
+    points shrinks like dt^3 (8x per halving)."""
+    errs = []
+    for n in (21, 41, 81):
+        t = np.linspace(0, 2, n)
+        net = decay_net(t)
+        u = np.exp(-(t + t ** 3))
+        x = net._vec_to_flat({"U": np.tile(u[:, None], (1, 5))}, {})
+        errs.append(np.max(net.collocation_error(x)))
+    assert 6.5 < errs[0] / errs[1] < 9.5 and 6.5 < errs[1] / errs[2] < 9.5, errs
+
+
+def test_place_time_nodes_follows_the_residual():
+    t = np.linspace(0, 2, 101)
+    tm = 0.5 * (t[1:] + t[:-1])
+    r = 1e-6 + np.exp(-((tm - 0.5) / 0.05) ** 2)  # error concentrated near t = 0.5
+    nodes, ratio = place_time_nodes(t, r, 41)
+    assert nodes[0] == 0 and nodes[-1] == 2 and np.all(np.diff(nodes) > 0) and ratio <= 2.0 + 1e-9
+    dt = np.diff(nodes)
+    near = np.abs(0.5 * (nodes[1:] + nodes[:-1]) - 0.5) < 0.1
+    assert dt[near].mean() < 0.5 * dt[~near].mean()
+
+
+def test_time_adapted_grid_reduces_the_collocation_error():
+    """Redistributing the same number of nodes by the residual lowers the largest interval error."""
+    t = np.linspace(0, 2, 21)
+    net = decay_net(t)
+    u = lambda tt: np.exp(-(tt + tt ** 3))
+    e0 = net.collocation_error(net._vec_to_flat({"U": np.tile(u(t)[:, None], (1, 5))}, {}))
+    nodes, _ = place_time_nodes(t, e0, 21)
+    net2 = decay_net(nodes)
+    e1 = net2.collocation_error(net2._vec_to_flat({"U": np.tile(u(nodes)[:, None], (1, 5))}, {}))
+    assert e1.max() < 0.7 * e0.max(), (e0.max(), e1.max())

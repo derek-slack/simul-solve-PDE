@@ -556,6 +556,41 @@ class Network:
             data_loss += jnp.sum(jnp.square((predicted - true_data) / self.data_sigma.get(state_name, 1.0)))
         return data_loss
 
+    def collocation_error(self, x):
+        """Physics residual left between the collocation points, per time interval.
+
+        Hermite-Simpson makes the interval's Hermite cubic satisfy the equations exactly at its two ends and its
+        midpoint. Elsewhere it does not, and how far it misses is the interval's local error, in the units of the
+        equations: r(s) = d/dt(cubic)(s) - f(cubic(s), t(s)). It is evaluated at s = 1/4 and 3/4, integrated over
+        space with the loss's quadrature weights, summed over states (Dirichlet and Unknown boundary nodes excluded:
+        no equation holds there), and returned as the root mean square over each interval (shape (n_t - 1,))."""
+        X, theta = self._flat_to_vec(jnp.asarray(x))
+        theta = self._theta_full(theta)
+        t = self.t_nodes
+        h = t[1:] - t[:-1]
+        F = self.colloc_rhs(t, X, theta)
+        total = 0.0
+        for s_ in (0.25, 0.75):
+            h00, h10 = 2 * s_ ** 3 - 3 * s_ ** 2 + 1, s_ ** 3 - 2 * s_ ** 2 + s_
+            h01, h11 = -2 * s_ ** 3 + 3 * s_ ** 2, s_ ** 3 - s_ ** 2
+            d00, d10 = 6 * s_ ** 2 - 6 * s_, 3 * s_ ** 2 - 4 * s_ + 1
+            d01, d11 = -6 * s_ ** 2 + 6 * s_, 3 * s_ ** 2 - 2 * s_
+            Xs, dXs = {}, {}
+            for name, v in X.items():
+                hb = _bcast(h, v[1:])
+                Xs[name] = h00 * v[:-1] + h10 * hb * F[name][:-1] + h01 * v[1:] + h11 * hb * F[name][1:]
+                dXs[name] = (d00 * v[:-1] + d10 * hb * F[name][:-1] + d01 * v[1:] + d11 * hb * F[name][1:]) / hb
+            Fs = self.colloc_rhs(t[:-1] + s_ * h, Xs, theta)
+            for name in X:
+                R = dXs[name] - Fs[name]
+                mask = self.states[name].dirichlet_mask()
+                if mask is not None:
+                    R = R * (1.0 - mask)
+                w = self._space_weights(name)
+                axes = tuple(range(1, R.ndim))
+                total = total + (jnp.sum(jnp.square(R) * w, axis=axes) if axes else jnp.square(R))
+        return np.asarray(jnp.sqrt(total / 2.0))
+
     def states_at(self, t_query, X, Xdot):
         """States at arbitrary times inside the grid, by the cubic Hermite polynomial through the nodes."""
         t = self.t_nodes
@@ -815,6 +850,32 @@ class Network:
         return jnp.concatenate(parts)
 
 
+def _equidistribute(x, cum, n, max_ratio, iterations=8):
+    """n nodes on [x[0], x[-1]] holding equal shares of a monitor whose running integral at the points x is cum
+    (piecewise linear between them). The monitor is smoothed over neighbouring cells of the new grid ([1, 2, 1] / 4
+    passes, de Boor iteration), with as many passes as keep neighbouring cells within max_ratio of each other.
+    Returns the nodes and the largest ratio of neighbouring cell sizes."""
+    def build(passes):
+        nodes = np.linspace(x[0], x[-1], n)
+        for _ in range(iterations):
+            Mc = np.diff(np.interp(nodes, x, cum)) / np.diff(nodes)  # monitor averaged over each new cell
+            for _ in range(passes):
+                Mp = np.concatenate([Mc[:1], Mc, Mc[-1:]])
+                Mc = 0.25 * Mp[:-2] + 0.5 * Mp[1:-1] + 0.25 * Mp[2:]
+            c = np.concatenate([[0.0], np.cumsum(Mc * np.diff(nodes))])
+            nodes = np.interp(np.linspace(0, c[-1], n), c, nodes)
+            nodes[0], nodes[-1] = x[0], x[-1]
+        steps = np.diff(nodes)
+        return nodes, float(np.max(np.maximum(steps[1:] / steps[:-1], steps[:-1] / steps[1:])))
+
+    passes = 4
+    nodes, ratio = build(passes)
+    while ratio > max_ratio and passes < 4096:
+        passes *= 2
+        nodes, ratio = build(passes)
+    return nodes, ratio
+
+
 def equidistribute(x, u, n, share=0.5, max_ratio=1.2, iterations=8):
     """Node coordinates for a stretched grid that follows the steep parts of u: n nodes on [x[0], x[-1]] placed so
     every cell holds the same integral of the monitor M = sqrt(1 + (alpha u_x)^2), where u_x is taken over all rows
@@ -842,26 +903,28 @@ def equidistribute(x, u, n, share=0.5, max_ratio=1.2, iterations=8):
             hi = mid
     M = monitor(hi)
     cumM = np.concatenate([[0.0], np.cumsum(0.5 * (M[1:] + M[:-1]) * np.diff(x))])
+    return _equidistribute(x, cumM, n, max_ratio, iterations)
 
-    def build(passes):
-        nodes = np.linspace(x[0], x[-1], n)
-        for _ in range(iterations):
-            Mc = np.diff(np.interp(nodes, x, cumM)) / np.diff(nodes)  # monitor averaged over each cell
-            for _ in range(passes):
-                Mp = np.concatenate([Mc[:1], Mc, Mc[-1:]])
-                Mc = 0.25 * Mp[:-2] + 0.5 * Mp[1:-1] + 0.25 * Mp[2:]
-            cum = np.concatenate([[0.0], np.cumsum(Mc * np.diff(nodes))])
-            nodes = np.interp(np.linspace(0, cum[-1], n), cum, nodes)
-            nodes[0], nodes[-1] = x[0], x[-1]
-        steps = np.diff(nodes)
-        return nodes, float(np.max(np.maximum(steps[1:] / steps[:-1], steps[:-1] / steps[1:])))
 
-    passes = 4
-    nodes, ratio = build(passes)
-    while ratio > max_ratio and passes < 4096:
-        passes *= 2
-        nodes, ratio = build(passes)
-    return nodes, ratio
+def place_time_nodes(t, residual, n, share=0.5, max_ratio=2.0, order=3):
+    """Time nodes from the collocation error (Network.collocation_error): n nodes on [t[0], t[-1]] where each
+    interval carries the same share of the estimated error.
+
+    On an interval of length dt the Hermite cubic's slope differs from the true one by O(dt^order) (order 3 for
+    Hermite-Simpson), so the physics residual it leaves behaves like r ~ C dt^3, with C set by the solution's own
+    time derivatives there. Making C dt^3 equal on every interval means node density proportional to
+    C^(1/3) = r^(1/3) / dt, estimated from the current residual on the current grid. As in space, `share` of the
+    nodes follow that density and the rest stay evenly spread, and neighbouring steps stay within max_ratio of each
+    other. Returns the nodes and the largest neighbouring step ratio."""
+    t = np.asarray(t, float)
+    r = np.asarray(residual, float)
+    dt = np.diff(t)
+    rho = np.cbrt(np.maximum(r, 0.0)) / dt  # C^(1/3), per unit time
+    mean = np.sum(rho * dt) / (t[-1] - t[0])
+    beta = share / (1 - share)
+    Mc = 1.0 + beta * (rho / mean if mean > 0 else 0.0)
+    cum = np.concatenate([[0.0], np.cumsum(Mc * dt)])
+    return _equidistribute(t, cum, n, max_ratio)
 
 
 def _trapz_weights(x):

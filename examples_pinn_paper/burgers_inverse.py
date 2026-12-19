@@ -33,7 +33,7 @@ import scipy.io  # noqa: E402
 from scipy.interpolate import CubicSpline, griddata  # noqa: E402
 
 from common import flatten, init_mlp, lbfgs_history, mlp  # noqa: E402
-from simul_solve import Network, Unknown, equidistribute  # noqa: E402
+from simul_solve import Network, Unknown, equidistribute, place_time_nodes  # noqa: E402
 from simul_solve.gauss_newton import levenberg_marquardt  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -57,15 +57,21 @@ def errors(l1, l2):
 
 
 # ----------------------------------------------------------------------------------------------- collocation
-def build_colloc(D, noise, nx_factor, rough_sigma, x_nodes=None, free_ends=False):
-    """x_nodes: physics node coordinates (a stretched grid); otherwise a uniform grid set by nx_factor."""
-    nt = D["t"].size
+def build_colloc(D, noise, nx_factor, rough_sigma, x_nodes=None, free_ends=False, t_nodes=None):
+    """x_nodes: physics node coordinates (a stretched grid); otherwise a uniform grid set by nx_factor.
+    t_nodes: time nodes (placed by the collocation error); otherwise the data's 100 times."""
+    nt = len(t_nodes) if t_nodes is not None else D["t"].size
     nx = len(x_nodes) if x_nodes is not None else int(round((D["x"].size - 1) * nx_factor)) + 1
     net = Network()
     net.create_states(["U"], [["t", "x"]], [[[D["t"][0], D["t"][-1]], [-1.0, 1.0]]],
                       [{"Num PLP": nt, "Num DLP": 0}], [[{"Num PLP": nt}, {"Num PLP": nx}]])
     net.create_parameters(["l1", "l2"], transforms={"l2": "log"})
-    net.set_grid({"x": np.asarray(x_nodes)} if x_nodes is not None else None)
+    coords = {}
+    if x_nodes is not None:
+        coords["x"] = np.asarray(x_nodes)
+    if t_nodes is not None:
+        coords["t"] = np.asarray(t_nodes)
+    net.set_grid(coords or None)
     U, P = net.states["U"], net.parameters
     net.set_physics_equation("U", lambda: -P["l1"] * U * U.derivative["x"] + P["l2"] * U.derivative["xx"])
     sigma = max(noise * np.std(D["uq"]), 1e-3)  # clean data: a nominal 1e-3
@@ -90,9 +96,20 @@ def estimate_ic(D, x_nodes, t_max=0.02):
     return spline(x_nodes), int(m.sum())
 
 
+def states_on(net, x, t_new, x_new):
+    """The fitted U at times t_new and positions x_new: in time by the interval's Hermite cubic (the collocation's own
+    polynomial, slopes from the collocated equations), in space by a cubic spline through the nodes."""
+    X, th = net._flat_to_vec(jnp.asarray(x))
+    F = net.colloc_rhs(net.t_nodes, X, net._theta_full(th))
+    Ut = np.asarray(net.states_at(jnp.asarray(t_new), X, F)["U"])
+    xr = np.asarray(net.coords["x"])
+    return np.stack([CubicSpline(xr, row)(x_new) for row in Ut])
+
+
 def run_colloc(D, noise, factors=(4,), weights=(1e6,), max_iter=50, rough_sigma=10.0, solver="gauss-newton",
                precond=None, lbfgs_iter=20000, stage_time=None, init="forward", al_rounds=0, stage_tol=1e-6,
-               adapt=(), adapt_share=0.5, profile=False, tune_prior=False, free_ends=False, tune_iter=25):
+               adapt=(), adapt_share=0.5, profile=False, tune_prior=False, free_ends=False, tune_iter=25,
+               time_nodes=None):
     """Continuation: solve on the first grid from the data interpolated onto it, then each later stage (a finer grid
     and/or a larger physics weight) from the previous solution interpolated onto its grid.
 
@@ -102,6 +119,9 @@ def run_colloc(D, noise, factors=(4,), weights=(1e6,), max_iter=50, rough_sigma=
     and consistent with the discretized equations; 'data' starts from the scattered data interpolated onto the grid.
     adapt: node counts of stretched grids solved after the uniform ones, each placed by equidistribute() from the
     previous solution (adapt_share: the fraction of nodes that follow the gradient).
+    time_nodes: with adapt, each adapted stage also gets this many time nodes, placed where the previous solution
+    leaves the largest physics residual between its collocation points (Network.collocation_error,
+    place_time_nodes); otherwise the time nodes stay at the data's times.
     tune_prior: after the last grid, choose the roughness prior strength by maximizing the Laplace evidence
     (gauss_newton.Session.tune_roughness), refitting with warm starts on the same mesh.
     al_rounds > 0: after the last grid has converged, that many augmented-Lagrangian rounds on it
@@ -110,16 +130,24 @@ def run_colloc(D, noise, factors=(4,), weights=(1e6,), max_iter=50, rough_sigma=
     the start of each stage (column norms of the Jacobian: computable with the same colored JVPs on a GPU)."""
     hist, t_off, it_off, prev = [], 0.0, 0, None
     stages = [(f, w, None) for f, w in zip(factors, weights)] + [(None, weights[-1], n) for n in adapt]
+    prev_net = prev_x = None
     for k_stage, (f, weight, n_adapt) in enumerate(stages):
         t_build = time.time()
-        x_nodes = None
+        x_nodes = t_new = None
+        if n_adapt and time_nodes:
+            r = prev_net.collocation_error(prev_x)
+            t_new, tratio = place_time_nodes(np.asarray(prev_net.t_nodes), r, time_nodes)
+            dts = np.diff(t_new)
+            print(f"  adapted time grid: {time_nodes} nodes (was {len(prev_net.t_nodes)}), largest interval residual "
+                  f"{r.max():.2e}, steps {dts.min():.4f}..{dts.max():.4f}, neighbour ratio <= {tratio:.2f}",
+                  flush=True)
         if n_adapt:
             x_nodes, ratio = equidistribute(prev[0], prev[1], n_adapt, share=adapt_share)
             f = f"a{n_adapt}"
             hmin = np.diff(x_nodes).min()
             print(f"  adapted grid: {n_adapt} nodes, smallest cell {hmin:.2e} (uniform {2 / (n_adapt - 1):.2e}), "
                   f"neighbour ratio <= {ratio:.2f}", flush=True)
-        net = build_colloc(D, noise, f if not n_adapt else None, rough_sigma, x_nodes, free_ends)
+        net = build_colloc(D, noise, f if not n_adapt else None, rough_sigma, x_nodes, free_ends, t_new)
         net.p_weight = weight
         tg, xg = np.meshgrid(np.asarray(net.t_nodes), net.coords["x"], indexing="ij")
         if prev is None:
@@ -138,7 +166,7 @@ def run_colloc(D, noise, factors=(4,), weights=(1e6,), max_iter=50, rough_sigma=
                 x = net._vec_to_flat({"U": U0}, th0)
         else:
             xp, Up, th0 = prev
-            U0 = np.stack([CubicSpline(xp, row)(net.coords["x"]) for row in Up])
+            U0 = states_on(prev_net, prev_x, np.asarray(net.t_nodes), np.asarray(net.coords["x"]))
             x = net._vec_to_flat({"U": U0}, th0)
         report = lambda p: errors(*[net._flat_to_vec(p)[1][k] for k in ("l1", "l2")])
         def minimize(x):
@@ -163,10 +191,7 @@ def run_colloc(D, noise, factors=(4,), weights=(1e6,), max_iter=50, rough_sigma=
             return z * sc, h
 
         def field_error(x):
-            Ux = np.asarray(net._flat_to_vec(jnp.asarray(x))[0]["U"])
-            xr = np.asarray(net.coords["x"])
-            return float(np.linalg.norm(np.stack([CubicSpline(xr, row)(D["x"]) for row in Ux]) - D["U"])
-                         / np.linalg.norm(D["U"]))
+            return float(np.linalg.norm(states_on(net, x, D["t"], D["x"]) - D["U"]) / np.linalg.norm(D["U"]))
 
         x, h = minimize(x)
         if al_rounds and k_stage == len(stages) - 1:  # exact physics on the final grid
@@ -186,7 +211,8 @@ def run_colloc(D, noise, factors=(4,), weights=(1e6,), max_iter=50, rough_sigma=
         t_off, it_off = hist[-1]["time"], hist[-1]["iter"]
         X, th = net._flat_to_vec(jnp.asarray(x))
         prev = (np.asarray(net.coords["x"]), np.asarray(X["U"]), {k: float(v) for k, v in th.items()})
-        print(f"  grid x{f} ({X['U'].shape[1]} nodes), p_weight {weight:.0e}: {h[-1]['iter']} it, total {hist[-1]['time']:.1f} s, "
+        prev_net, prev_x = net, np.asarray(x)
+        print(f"  grid x{f} ({X['U'].shape[1]} nodes x {X['U'].shape[0]} times), p_weight {weight:.0e}: {h[-1]['iter']} it, total {hist[-1]['time']:.1f} s, "
               f"lambda1 {hist[-1]['lambda1']:.6f} ({hist[-1]['e1']:.3f}%), lambda2 {hist[-1]['lambda2']:.7f} "
               f"({hist[-1]['e2']:.3f}%)", flush=True)
     if tune_prior:
@@ -203,13 +229,14 @@ def run_colloc(D, noise, factors=(4,), weights=(1e6,), max_iter=50, rough_sigma=
                          nx_factor="evidence", p_weight=weights[-1]))
         X, th = net._flat_to_vec(jnp.asarray(x))
         prev = (np.asarray(net.coords["x"]), np.asarray(X["U"]), {k: float(v) for k, v in th.items()})
+        prev_net, prev_x = net, np.asarray(x)
         sig = {k: round(v["sigma_new"], 4) for k, v in last["states"].items()}
         sig.update({f"{k} ends": round(v["sigma_new"], 4) for k, v in (last.get("boundaries") or {}).items()})
         print(f"  evidence: sigma {sig} after {len(th_hist)} steps, {time.time() - t_tune:.1f} s, "
               f"lambda1 {last['lambda1']:.6f} ({last['e1']:.3f}%), lambda2 {last['lambda2']:.7f} ({last['e2']:.3f}%), "
               f"field error {field_error(x):.3e}", flush=True)
     np.save(os.path.join(HERE, "results", f"burgers_colloc_U_noise{noise:g}.npy"), prev[1])
-    U_grid = np.stack([CubicSpline(prev[0], row)(D["x"]) for row in prev[1]])
+    U_grid = states_on(prev_net, prev_x, D["t"], D["x"])
     np.save(os.path.join(HERE, "results", f"field_colloc_noise{noise:g}_seed{D['seed']}.npy"), U_grid)
     u_err = np.linalg.norm(U_grid - D["U"]) / np.linalg.norm(D["U"])
     return hist, float(u_err), {k: float(v) for k, v in net.loss_terms(jnp.asarray(x)).items()}
@@ -273,6 +300,8 @@ def main():
     ap.add_argument("--stage-time", type=float, default=None, help="collocation L-BFGS: seconds per stage")
     ap.add_argument("--adapt", default="", help="collocation: node counts of adapted (stretched) grids solved after "
                     "the uniform --factors grids, e.g. 257 or 257,513")
+    ap.add_argument("--time-nodes", type=int, default=None,
+                    help="collocation: time nodes of the adapted stages, placed by the collocation error")
     ap.add_argument("--adapt-share", type=float, default=0.5,
                     help="collocation: fraction of adapted-grid nodes that follow the gradient")
     ap.add_argument("--tune-prior", action="store_true",
@@ -304,6 +333,7 @@ def main():
                                         lbfgs_iter=a.lbfgs_iter, stage_time=a.stage_time, init=a.init,
                                         al_rounds=a.al_rounds, stage_tol=a.stage_tol,
                                         adapt=[int(n) for n in a.adapt.split(",") if n], adapt_share=a.adapt_share,
+                                        time_nodes=a.time_nodes,
                                         profile=a.profile, tune_prior=a.tune_prior, free_ends=a.free_ends,
                                         tune_iter=a.tune_iter)
     else:
@@ -312,7 +342,7 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     tag = f"_f{a.factors.replace(',', '-')}" + (f"_w{a.weights.replace(',', '-')}" if a.weights else "") \
         + (f"_lbfgs-{a.precond}" if a.solver == "lbfgs" else "") + ("_init-data" if a.init == "data" else "") + (f"_al{a.al_rounds}" if a.al_rounds else "") \
-        + (f"_adapt{a.adapt.replace(',', '-')}" if a.adapt else "") + ("_evidence" if a.tune_prior else "") + ("_free" if a.free_ends else "") \
+        + (f"_adapt{a.adapt.replace(',', '-')}" if a.adapt else "") + ("_evidence" if a.tune_prior else "") + ("_free" if a.free_ends else "") + (f"_t{a.time_nodes}" if a.time_nodes else "") \
         if a.method == "colloc" else ""
     with open(os.path.join(a.out, f"burgers_{a.method}_noise{a.noise:g}_seed{a.seed}{tag}.json"), "w") as f:
         json.dump(dict(problem="burgers_inverse", method=a.method, noise=a.noise, seed=a.seed, u_rel_l2=u_err, args=vars(a),
