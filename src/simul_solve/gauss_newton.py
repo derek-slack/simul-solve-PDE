@@ -101,7 +101,13 @@ class BlockCG:
     space-time system. CG stops at relative residual `rtol` (an inexact Newton step: the Levenberg-Marquardt
     acceptance test guards it)."""
 
-    def __init__(self, jac, time_block=4, rtol=1e-6, max_iter=2000):
+    def __init__(self, jac, time_block=4, rtol=1e-6, max_iter=2000, coarsen=4):
+        """coarsen: spatial coarsening factor of the coarse-grid correction (0 or 1: none). The coarse grid keeps
+        every coarsen-th node in each spatial dimension (only dimensions where (n - 1) is divisible by it) and every
+        time row; the coarse operator is the Galerkin product P^T (J^T J + mu D) P with P interpolating linearly in
+        space, and the preconditioner is symmetric multiplicative: block solve, coarse correction, block solve. The
+        coarse grid takes the smooth, global modes that the time blocks alone cannot, which would otherwise make the
+        CG count grow as the grid is refined."""
         self.jac, self.time_block, self.rtol, self.max_iter = jac, time_block, rtol, max_iter
         self.iterations = []
         nt = jac.blocks[0][2]
@@ -111,6 +117,35 @@ class BlockCG:
                    for _, off, nt_, nsp, _S in jac.blocks]
             self.groups.append(np.concatenate([i.ravel() for i in idx]))
         self.params = np.arange(jac.n_p)
+        self.P = self._prolongation(coarsen) if coarsen and coarsen > 1 else None
+
+    def _prolongation(self, c):
+        """Sparse P (fine unknowns x coarse unknowns): parameters kept, each state interpolated linearly in space
+        from every c-th node (in index space), time rows kept."""
+        def interp_1d(n):
+            if (n - 1) % c or n <= c:
+                return sps.identity(n, format="csr")
+            nc = (n - 1) // c + 1
+            rows, cols, vals = [], [], []
+            for i in range(n):
+                j, r = divmod(i, c)
+                if r == 0:
+                    rows.append(i), cols.append(j), vals.append(1.0)
+                else:
+                    w = r / c
+                    rows += [i, i]
+                    cols += [j, j + 1]
+                    vals += [1 - w, w]
+            return sps.csr_matrix((vals, (rows, cols)), shape=(n, nc))
+
+        mats = [sps.identity(self.jac.n_p, format="csr")]
+        for _, off, nt, nsp, S in self.jac.blocks:
+            M = sps.identity(nt, format="csr")
+            for n in S:
+                M = sps.kron(M, interp_1d(n), format="csr")
+            mats.append(M)
+        P = sps.block_diag(mats, format="csr")
+        return P if P.shape[1] < P.shape[0] else None
 
     def prepare(self, J):
         """Per Gauss-Newton iteration: the pieces that do not depend on the damping."""
@@ -122,6 +157,10 @@ class BlockCG:
         self.blocks = [(Jc[:, g].T @ Jc[:, g]).tocsc() for g in self.groups]
         Jp = Jc[:, self.params].toarray()
         self.App = Jp.T @ Jp
+        if self.P is not None:
+            JcP = (self.J @ self.P).tocsr()
+            self.Ac0 = (JcP.T @ JcP).tocsr()
+            self.PdP = None
         return self.d
 
     def solve(self, b, mu):
@@ -131,7 +170,7 @@ class BlockCG:
                    for B, g in zip(self.blocks, self.groups)]
         Pinv = np.linalg.inv(self.App + np.diag(mu * d[self.params])) if self.params.size else None
 
-        def prec(v):
+        def block(v):
             z = np.empty_like(v)
             for lu, g in zip(factors, self.groups):
                 z[g] = lu.solve(v[g])
@@ -139,7 +178,20 @@ class BlockCG:
                 z[self.params] = Pinv @ v[self.params]
             return z
 
-        A = spla.LinearOperator((n, n), matvec=lambda v: self.JT @ (self.J @ v) + mu * d * v, dtype=float)
+        Amul = lambda v: self.JT @ (self.J @ v) + mu * d * v
+        if self.P is None:
+            prec = block
+        else:
+            Ac = self.Ac0 + (self.P.T @ sps.diags(mu * d) @ self.P)
+            coarse = SPDSolver()
+            coarse_solve = lambda v: coarse.solve(Ac, v)
+
+            def prec(v):  # symmetric multiplicative two-level: block, coarse, block
+                z = block(v)
+                z = z + self.P @ coarse_solve(self.P.T @ (v - Amul(z)))
+                return z + block(v - Amul(z))
+
+        A = spla.LinearOperator((n, n), matvec=Amul, dtype=float)
         M = spla.LinearOperator((n, n), matvec=prec, dtype=float)
         count = [0]
         y, info = spla.cg(A, b, rtol=self.rtol, maxiter=self.max_iter, M=M,
@@ -283,13 +335,14 @@ class SparseJacobian:
 
 def levenberg_marquardt(network, x0, data=None, max_iter=100, tol=1e-10, report=None, verbose=False, batch=64,
                         time_limit=None, space_coloring=True, profile=False, jac=None, lin=None, mu0=1e-3,
-                        linear="direct", time_block=4, cg_rtol=1e-6):
+                        linear="direct", time_block=4, cg_rtol=1e-6, coarsen=4):
     """Minimize sum(r**2). Stops when the relative decrease of the loss and the relative step are both below tol, or
     after max_iter Jacobians. report(x) -> dict is recorded with wall time after each accepted step.
     profile: time each part of the iteration (setup, residuals, Jacobian pieces, normal equations, linear solves,
     report) and print the split at the end; it is also returned in the last history entry under 'timing'.
     linear: 'direct' (sparse Cholesky of J^T J + mu D, PARDISO) or 'cg' (BlockCG: conjugate gradients with a
-    block-Jacobi preconditioner over `time_block` time rows; no factorization of the full system, for large grids).
+    block-Jacobi preconditioner over `time_block` time rows and a coarse-grid correction coarsened by `coarsen` in
+    space; no factorization of the full system, for large grids).
     jac, lin, mu0: a SparseJacobian, an SPDSolver and a starting damping to reuse from an earlier call (see Session);
     by default new ones are made. The last history entry holds the final damping under 'mu'.
     Returns (x, history)."""
@@ -303,7 +356,7 @@ def levenberg_marquardt(network, x0, data=None, max_iter=100, tol=1e-10, report=
               "linear solves (host)": 0.0, "report": 0.0})
     n_solves, n_res = 0, 0
     lin = SPDSolver() if own_lin else lin
-    cg = BlockCG(jac, time_block=time_block, rtol=cg_rtol) if linear == "cg" else None
+    cg = BlockCG(jac, time_block=time_block, rtol=cg_rtol, coarsen=coarsen) if linear == "cg" else None
     J = None
     t0 = time.time()
     x = np.asarray(x0, dtype=float)

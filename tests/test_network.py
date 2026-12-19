@@ -738,18 +738,18 @@ def test_two_dimensional_prior_rank_matches_dense():
     ses.close()
 
 
-@pytest.mark.parametrize("time_block", [1, 3])
-def test_block_cg_matches_direct_solve(time_block):
+@pytest.mark.parametrize("time_block,coarsen", [(1, 1), (3, 1), (1, 5)])
+def test_block_cg_matches_direct_solve(time_block, coarsen):
     """Levenberg-Marquardt with the block-preconditioned CG step reaches the same fit as with the direct solve."""
     from simul_solve.gauss_newton import levenberg_marquardt
     out = {}
     for linear in ("direct", "cg"):
-        net = burgers2d_net(11, 9)
+        net = burgers2d_net(11, 9)  # with coarsen=5 only x is coarsened ((9 - 1) is not divisible by 5)
         rng = np.random.default_rng(2)
         x0 = net._vec_to_flat({"U": 0.3 + 0.01 * rng.normal(size=(5, 11, 9)),
                                "V": 0.1 + 0.01 * rng.normal(size=(5, 11, 9))}, {"nu": 0.05})
         x, hist = levenberg_marquardt(net, x0, max_iter=40, tol=1e-14, linear=linear, time_block=time_block,
-                                      cg_rtol=1e-10)
+                                      cg_rtol=1e-10, coarsen=coarsen)
         out[linear] = (np.asarray(x), hist[-1]["loss"], hist[-1].get("timing", {}).get("cg_iterations"))
     assert np.isclose(out["cg"][1], out["direct"][1], rtol=1e-6), (out["cg"][1], out["direct"][1])
     states_cg, states_dir = out["cg"][0][1:], out["direct"][0][1:]  # the random data leave nu unidentifiable

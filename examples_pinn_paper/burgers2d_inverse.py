@@ -133,7 +133,7 @@ def estimate_ic(D, g, t_max=0.05):
 
 
 def run_colloc(D, grids, nt, rough_sigma=10.0, max_iter=50, tune_prior=False, profile=False, linear="direct",
-               time_block=4):
+               time_block=4, coarsen=4):
     from simul_solve.forward import ForwardSolver
     hist, t_off, it_off, prev = [], 0.0, 0, None
     t_start = time.time()
@@ -160,7 +160,7 @@ def run_colloc(D, grids, nt, rough_sigma=10.0, max_iter=50, tune_prior=False, pr
         if profile:
             print(f"    [profile] grid {n} x {n}:", flush=True)
         x, h = levenberg_marquardt(net, x, max_iter=max_iter, tol=1e-10, report=report, batch=32, profile=profile,
-                                   linear=linear, time_block=time_block)
+                                   linear=linear, time_block=time_block, coarsen=coarsen)
         t_off += time.time() - t_build - h[-1]["time"]
         for r in h[(1 if hist else 0):]:
             hist.append(dict(r, time=r["time"] + t_off, iter=r["iter"] + it_off, grid=n))
@@ -254,6 +254,8 @@ def main():
     ap.add_argument("--linear", choices=["direct", "cg"], default="direct",
                     help="collocation: linear solver of each Gauss-Newton step")
     ap.add_argument("--time-block", type=int, default=4, help="collocation, --linear cg: time rows per block")
+    ap.add_argument("--coarsen", type=int, default=4,
+                    help="collocation, --linear cg: spatial coarsening of the coarse-grid correction (1: none)")
     ap.add_argument("--max-iter", type=int, default=50000)
     ap.add_argument("--time-limit", type=float)
     a = ap.parse_args()
@@ -262,7 +264,8 @@ def main():
     t0 = time.time()
     if a.method == "colloc":
         hist, err = run_colloc(D, [int(n) for n in a.grids.split(",")], a.nt, tune_prior=a.tune_prior,
-                               profile=a.profile, max_iter=a.gn_iter, linear=a.linear, time_block=a.time_block)
+                               profile=a.profile, max_iter=a.gn_iter, linear=a.linear, time_block=a.time_block,
+                               coarsen=a.coarsen)
     else:
         hist, err = run_pinn(D, a.seed, a.max_iter, a.time_limit)
     print(f"  total {time.time() - t0:.1f} s, relative L2 error of (u, v) on the 21 x 101 x 101 grid {err:.3e}")
