@@ -4,9 +4,11 @@ The loss is sum(r**2) for the residual vector of Network.residuals. Every residu
 the states at two adjacent time rows (kk, kk + 1). Two state columns at the same spatial node whose time rows differ
 by an even number therefore never meet in one residual, so the Jacobian is recovered exactly from one JVP per
 (state, row parity, spatial node) and one per parameter: 2 * n_spatial + n_parameters JVPs however many time nodes
-there are. On a 1-D grid without observations every residual also stays within SPACE_RADIUS nodes of an anchor
-node, so columns are colored in space too (spatial index mod m, m >= 2 * SPACE_RADIUS + 1): then about
-2 * m * n_states + n_parameters JVPs suffice, whatever the grid size. On a periodic grid of N = n - 1 distinct points
+there are. Without observations every residual also has an anchor node (Network.residual_space_anchors) and
+depends only on nodes within some reach of it, measured from the equations at the first call; columns are then
+colored in space too (spatial index mod m per dimension, m = 2 * reach + 1): about 2 * m^d * n_states + n_parameters
+JVPs suffice, whatever the grid size. Every Jacobian is checked against one JVP along a random direction, so a wider
+or nonlocal dependence the measurement missed widens the coloring instead of giving a wrong Jacobian. On a periodic grid of N = n - 1 distinct points
 distances are taken around the circle, m divides N, and the duplicate end node gets a group of its own. The damped normal equations are solved with a sparse direct solver: PARDISO (pip install pypardiso; nested-
 dissection ordering, fast on these grid-structured matrices) when installed, else SuperLU, whose minimum-degree
 orderings fill in badly here and limit it to small grids.
@@ -17,6 +19,7 @@ discretized PDE, and L-BFGS needs thousands of iterations where Gauss-Newton nee
 
 import os
 import time
+import warnings
 from itertools import product
 
 import jax
@@ -46,7 +49,6 @@ def _spd_solve(M, b):
     return y
 
 
-SPACE_RADIUS = 4  # Hermite-Simpson with second derivatives reaches 2 nodes (3 at an extrapolated end)
 
 
 class SPDSolver:
@@ -109,7 +111,8 @@ class BlockCG:
         coarse grid takes the smooth, global modes that the time blocks alone cannot, which would otherwise make the
         CG count grow as the grid is refined."""
         self.jac, self.time_block, self.rtol, self.max_iter = jac, time_block, rtol, max_iter
-        self.iterations = []
+        self.iterations, self.failures = [], 0
+        self._coarse = SPDSolver()
         nt = jac.blocks[0][2]
         self.groups = []
         for k0 in range(0, nt, time_block):
@@ -183,7 +186,7 @@ class BlockCG:
             prec = block
         else:
             Ac = self.Ac0 + (self.P.T @ sps.diags(mu * d) @ self.P)
-            coarse = SPDSolver()
+            coarse = self._coarse  # one solver kept: the coarse pattern is fixed, so its analysis is reused
             coarse_solve = lambda v: coarse.solve(Ac, v)
 
             def prec(v):  # symmetric multiplicative two-level: block, coarse, block
@@ -197,7 +200,12 @@ class BlockCG:
         y, info = spla.cg(A, b, rtol=self.rtol, maxiter=self.max_iter, M=M,
                           callback=lambda _: count.__setitem__(0, count[0] + 1))
         self.iterations.append(count[0])
+        if info != 0:  # not converged to rtol (or a breakdown): the step is still tried and judged by the loss
+            self.failures += 1
         return y
+
+    def close(self):
+        self._coarse.close()
 
 
 class SparseJacobian:
@@ -210,18 +218,8 @@ class SparseJacobian:
         self.kk = network.residual_intervals(data)
         anchors = network.residual_space_anchors(data) if space_coloring else None
         self.anchor, self.periods = anchors if anchors is not None else (None, None)
-        self.m = None
-        if self.anchor is not None:  # colors per dimension: index mod m (m divides the period of periodic dims)
-            self.m = []
-            for per in self.periods:
-                m = 2 * SPACE_RADIUS + 1
-                if per is not None:
-                    divisors = [mm for mm in range(m, per // 2 + 1) if per % mm == 0]
-                    if not divisors:
-                        self.anchor, self.m = None, None
-                        break
-                    m = divisors[0]
-                self.m.append(m)
+        self.reach, self.m = None, None  # measured from the equations at the first call (_measure_reach)
+        self.checks = 0
         self.n_p = len(network.parameters)
         self.blocks, off = [], self.n_p
         for s, st in network.states.items():
@@ -252,6 +250,60 @@ class SparseJacobian:
                 "broughness": {k: jnp.asarray(v, dtype=float) for k, v in self.hyper.get("broughness", {}).items()},
                 "p_weight": jnp.asarray(self.hyper["p_weight"], dtype=float)}
 
+    def _set_colors(self, reach):
+        """Colors per spatial dimension: index mod m, m = 2 reach + 1, so two nodes of one color are never both
+        within reach of one anchor (m divides the period of a periodic dimension). Where no such m saves work, the
+        columns are colored in time only."""
+        self.reach, self.m = list(reach), []
+        S = self.blocks[0][4]
+        for r, per, n in zip(self.reach, self.periods, S):
+            m = 2 * r + 1
+            if per is not None:
+                divisors = [mm for mm in range(m, per // 2 + 1) if per % mm == 0]
+                if not divisors:
+                    self.anchor, self.m = None, None
+                    return
+                m = divisors[0]
+            elif m >= n:
+                self.anchor, self.m = None, None
+                return
+            self.m.append(m)
+
+    def _measure_reach(self, x):
+        """How far, per spatial dimension, a residual reaches from its anchor node: JVPs with one-hot tangents at
+        nodes near each end and in the middle of every state's grid (every combination in several dimensions), at a
+        slightly perturbed x so that no dependence vanishes by an exact zero. The reach is then a property of the
+        equations, priors and boundary conditions actually set, not an assumed stencil width; every Jacobian is still
+        checked against a random JVP (see __call__), which catches a dependence these probes miss."""
+        rng = np.random.default_rng(0)
+        xp = jnp.asarray(x + 1e-3 * rng.standard_normal(np.shape(x)) * (1 + np.abs(x)))
+        probes = []
+        for s, off, nt, nsp, S in self.blocks:
+            tt = nt // 2
+            pos = [sorted({min(max(p, 0), n - 1) for p in (0, 1, 2, 3, n // 2, n - 4, n - 3, n - 2, n - 1)})
+                   for n in S]
+            for node in product(*pos):
+                probes.append((tt, node, off + tt * nsp + int(np.ravel_multi_index(node, S))))
+        reach = [0] * len(self.periods)
+        for i0 in range(0, len(probes), self.batch):
+            chunk = probes[i0:i0 + self.batch]
+            V = np.zeros((self.batch, self.n))
+            for b, (_, _, col) in enumerate(chunk):
+                V[b, col] = 1.0
+            out = np.asarray(self.jvps(xp, jnp.asarray(V)))
+            for b, (tt, node, _) in enumerate(chunk):
+                nz = np.nonzero(out[b])[0]
+                if np.any((self.kk[nz] != tt) & (self.kk[nz] != tt - 1)):
+                    raise RuntimeError("a residual depends on states beyond its two time rows: the Jacobian cannot be "
+                                       "colored in time")
+                for k, per in enumerate(self.periods):
+                    d = np.abs(self.anchor[nz, k] - node[k])
+                    if per:
+                        d = np.minimum(d % per, per - d % per)
+                    if d.size:
+                        reach[k] = max(reach[k], int(d.max()))
+        return reach
+
     def _color_nodes(self, S, combo):
         """Flat spatial indices of the nodes of one color combination (per dimension a color or 'end')."""
         per_dim = []
@@ -267,7 +319,9 @@ class SparseJacobian:
     def _group_tangents(self, groups):
         V = np.zeros((len(groups), self.n))
         for b, g in enumerate(groups):
-            if g[0] == "p":
+            if g[0] == "check":
+                V[b] = self._check_v
+            elif g[0] == "p":
                 V[b, g[1]] = 1.0
             else:
                 _, off, nt, nsp, S, a, combo = g
@@ -276,6 +330,30 @@ class SparseJacobian:
         return V
 
     def __call__(self, x):
+        """The sparse Jacobian at x, from colored JVPs. One more JVP, along a random direction v (it usually fills
+        a padding slot of the last batch, so it costs nothing), checks it: if J v differs from the JVP beyond
+        rounding, some residual depends on nodes the coloring assumed it does not (a wider stencil or a nonlocal
+        term). The reach is then doubled and the Jacobian rebuilt, down to coloring in time only; if even that
+        fails, an error is raised rather than a wrong Jacobian returned."""
+        x = np.asarray(x, dtype=float)
+        if self.anchor is not None and self.reach is None:
+            self._set_colors(self._measure_reach(x))
+        while True:
+            J, err = self._build(x)
+            if err <= 0:
+                return J
+            if self.anchor is None:
+                raise RuntimeError(f"sparse Jacobian disagrees with a JVP (relative error {err:.1e}) even with "
+                                   "columns colored in time only: a residual depends on states beyond its two time "
+                                   "rows")
+            warnings.warn(f"sparse Jacobian disagrees with a JVP (relative error {err:.1e}): a residual reaches more "
+                          f"than {self.reach} nodes from its anchor; coloring with twice that reach", stacklevel=2)
+            self._set_colors([2 * r + 1 for r in self.reach])
+
+    def _build(self, x):
+        rng = np.random.default_rng(self.checks)
+        self.checks += 1
+        self._check_v = rng.choice([-1.0, 1.0], self.n)
         groups = [("p", i) for i in range(self.n_p)]
         for s, off, nt, nsp, S in self.blocks:
             if self.anchor is None:
@@ -284,7 +362,9 @@ class SparseJacobian:
                 lists = [list(range(m)) + (["end"] if per else []) for m, per in zip(self.m, self.periods)]
                 combos = list(product(*lists))
             groups += [("s", off, nt, nsp, S, a, c) for a in (0, 1) for c in combos]
+        groups.append(("check",))
         rows, cols, vals = [], [], []
+        check = None
         x = jnp.asarray(x)
         T = self.timing
         for i0 in range(0, len(groups), self.batch):
@@ -300,6 +380,9 @@ class SparseJacobian:
             T["jac: JVPs (device)"] += time.perf_counter() - t
             t = time.perf_counter()
             for b, g in enumerate(chunk):
+                if g[0] == "check":
+                    check = out[b]
+                    continue
                 nz = np.nonzero(out[b])[0]
                 if g[0] == "p":
                     c = np.full(nz.size, g[1])
@@ -313,12 +396,12 @@ class SparseJacobian:
                             if ck == "end":
                                 idx.append(np.full(nz.size, S[k] - 1))
                                 continue
-                            lo = self.anchor[nz, k] - SPACE_RADIUS
+                            lo = self.anchor[nz, k] - self.reach[k]
                             jk = lo + (ck - lo) % self.m[k]
                             if self.periods[k]:
                                 jk = jk % self.periods[k]
-                            elif np.any((jk < 0) | (jk >= S[k])):
-                                raise RuntimeError("residual depends on a node outside the grid: coloring failed")
+                            elif np.any((jk < 0) | (jk >= S[k])):  # beyond the grid: not this color's node
+                                return None, np.inf
                             idx.append(jk)
                         jj = np.ravel_multi_index(tuple(idx), S)
                     c = off + self.rows_for[a][nz] * nsp + jj
@@ -329,8 +412,13 @@ class SparseJacobian:
         t = time.perf_counter()
         m = self.kk.size
         J = sps.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(m, self.n))
+        Jv = J @ self._check_v
+        scale = abs(J) @ np.ones(self.n)
+        eps = np.finfo(check.dtype).eps
+        bad = np.abs(Jv - check) > 1e3 * eps * (scale + np.abs(check)) + np.finfo(float).tiny
+        err = float(np.linalg.norm(Jv - check) / max(np.linalg.norm(check), 1e-300)) if np.any(bad) else 0.0
         T["jac: sparse build (host)"] += time.perf_counter() - t
-        return J
+        return J, err
 
 
 def levenberg_marquardt(network, x0, data=None, max_iter=100, tol=1e-10, report=None, verbose=False, batch=64,
@@ -345,7 +433,8 @@ def levenberg_marquardt(network, x0, data=None, max_iter=100, tol=1e-10, report=
     space; no factorization of the full system, for large grids).
     jac, lin, mu0: a SparseJacobian, an SPDSolver and a starting damping to reuse from an earlier call (see Session);
     by default new ones are made. The last history entry holds the final damping under 'mu'.
-    Returns (x, history)."""
+    Returns (x, history). The last history entry holds 'status': 'converged' (the tolerance was met), 'max_iter',
+    'time_limit' or 'no_decrease' (30 damping increases found no step that lowers the loss)."""
     t_setup = time.perf_counter()
     own_jac, own_lin = jac is None, lin is None
     jac = SparseJacobian(network, data, batch, space_coloring) if own_jac else jac
@@ -365,6 +454,7 @@ def levenberg_marquardt(network, x0, data=None, max_iter=100, tol=1e-10, report=
     cost = float(r @ r)
     hist = [dict(iter=0, time=0.0, loss=cost, **(report(x) if report else {}))]
     mu, nu = mu0, 2.0
+    status = "max_iter"
     for it in range(1, max_iter + 1):
         J = jac(x)
         tt = time.perf_counter()
@@ -394,7 +484,8 @@ def levenberg_marquardt(network, x0, data=None, max_iter=100, tol=1e-10, report=
                 accepted = True
                 break
             mu, nu = mu * nu, nu * 2
-        if not accepted:
+        if not accepted:  # no step lowers the loss: at a minimum to rounding, or a bad model or start
+            status = "no_decrease"
             break
         rel_decrease = (cost - cost_new) / max(cost, 1e-300)
         rel_step = np.linalg.norm(dx) / (np.linalg.norm(x) + 1e-300)
@@ -407,11 +498,24 @@ def levenberg_marquardt(network, x0, data=None, max_iter=100, tol=1e-10, report=
         if verbose:
             print(f"    LM {it}: loss {cost:.6e}, mu {mu:.1e}, step {rel_step:.1e}, {hist[-1]['time']:.1f} s",
                   flush=True)
-        if (rel_decrease < tol and rel_step < np.sqrt(tol)) or (time_limit and hist[-1]["time"] > time_limit):
+        if rel_decrease < tol and rel_step < np.sqrt(tol):
+            status = "converged"
+            break
+        if time_limit and hist[-1]["time"] > time_limit:
+            status = "time_limit"
             break
     if own_lin:
         lin.close()
+    if cg is not None:
+        cg.close()
     hist[-1]["mu"] = mu
+    hist[-1]["status"] = status
+    if cg is not None and cg.failures:
+        hist[-1]["cg_failures"] = cg.failures
+        warnings.warn(f"conjugate gradients missed the tolerance in {cg.failures} of {len(cg.iterations)} solves",
+                      stacklevel=2)
+    if status != "converged" and verbose:
+        print(f"    LM stopped: {status}", flush=True)
     total = time.time() - t0 + T["setup (coloring, first residual + compile)"]
     timing = dict(T, total=total, iterations=hist[-1]["iter"], linear_solves=n_solves, residual_evals=n_res,
                   pardiso_analyses=lin.analyses, cg_iterations=list(cg.iterations) if cg else None,
@@ -430,6 +534,18 @@ def levenberg_marquardt(network, x0, data=None, max_iter=100, tol=1e-10, report=
     return x, hist
 
 
+def _checked(M, Y, B, what):
+    """Relative residual of the solve M Y = B, with a warning when it is not small. M = J^T J is singular when some
+    combination of unknowns is fixed by neither data, physics nor priors (for example no initial condition and no
+    initial-state prior); a direct solver may then return a large, wrong answer without an error, so the answer is
+    checked instead of trusted."""
+    res = float(np.linalg.norm(M @ Y - B) / max(np.linalg.norm(B), 1e-300))
+    if not np.isfinite(res) or res > 1e-6:
+        warnings.warn(f"{what}: J^T J is singular or nearly so (solve residual {res:.1e}); some unknowns are not "
+                      "determined by the data, physics or priors, and these results are not reliable", stacklevel=3)
+    return res
+
+
 def _spd_solve_many(M, B):
     """Solve M Y = B for several right-hand sides (columns of B), factoring M once."""
     M, B = M.astype(np.float64), np.asarray(B, dtype=np.float64)
@@ -438,6 +554,10 @@ def _spd_solve_many(M, B):
     except ImportError:
         lu = spla.splu(M.tocsc(), permc_spec="COLAMD")
         return lu.solve(np.asarray(B))
+    empty = np.flatnonzero(np.diff(M.tocsr().indptr) == 0)
+    if empty.size:
+        raise ValueError(f"J^T J is singular: unknowns {empty[:10].tolist()}{'...' if empty.size > 10 else ''} enter no "
+                         "residual (a parameter that appears in no equation, or a node no term touches)")
     solver = pypardiso.PyPardisoSolver(mtype=2)
     Y = solver.solve(sps.triu(M, format="csr"), np.asfortranarray(B))
     solver.free_memory(everything=True)
@@ -459,6 +579,8 @@ def diagnostics(network, x, data=None, probes=30, seed=0, batch=64):
     chi2_ratio         chi2 / (n_data - dof): about 1 for a consistent fit. Well below 1: the states are fitting
                        noise (physics weight too weak for this sigma). Well above 1: model or discretization
                        error, or sigma too small.
+    solve_residual     relative residual of the linear solve; a warning is given above 1e-6 (J^T J singular: some
+                       unknowns undetermined, the error bars meaningless)
     """
     x = np.asarray(x, dtype=float)
     jac = SparseJacobian(network, data, batch)
@@ -474,7 +596,9 @@ def diagnostics(network, x, data=None, probes=30, seed=0, batch=64):
     JdZ = np.asarray(Jd.T @ Z)
     E = np.zeros((A.shape[0], n_p))
     E[np.arange(n_p), np.arange(n_p)] = 1.0
-    Y = _spd_solve_many(A, np.hstack([E, JdZ]))
+    RHS = np.hstack([E, JdZ])
+    Y = _spd_solve_many(A, RHS)
+    solve_residual = _checked(A, Y, RHS, "diagnostics")
     cov_z = Y[:n_p, :n_p]
     cov_z = 0.5 * (cov_z + cov_z.T)
     dof = float(np.mean(np.sum(JdZ * Y[:, n_p:], axis=0)))
@@ -493,7 +617,8 @@ def diagnostics(network, x, data=None, probes=30, seed=0, batch=64):
     n_data = int(is_data.sum())
     return {"params": dict(zip(names, np.asarray(physical(zp)).tolist())),
             "std": dict(zip(names, np.sqrt(np.diag(cov)).tolist())), "cov": cov.tolist(), "names": names,
-            "chi2": chi2, "n_data": n_data, "dof": dof, "chi2_ratio": chi2 / max(n_data - dof, 1e-12)}
+            "chi2": chi2, "n_data": n_data, "dof": dof, "chi2_ratio": chi2 / max(n_data - dof, 1e-12),
+            "solve_residual": solve_residual}
 
 
 # ---------------------------------------------------------------------------------------------- sessions
@@ -586,6 +711,7 @@ class Session:
             B_parts.append(B)
         B = np.hstack(B_parts)
         Y = self.lin.solve(A, B)
+        _checked(A, Y, B, "hat_traces")
         out = {}
         for name, (c0, nc) in cols.items():
             v = np.sum(B[:, c0:c0 + nc] * Y[:, c0:c0 + nc], axis=0)
@@ -648,6 +774,10 @@ class Session:
         boundary values) is left as it is from then on, since tightening it further changes nothing. Each step changes
         a hyperparameter by at most max_factor. Start from a converged fit: from a poor one (e.g. physics parameters far off) the updates can run
         away. Returns (x, history: per step the old and new values, the gammas, and the refit)."""
+        if physics and self.net.defect_shift:
+            raise ValueError("physics=True with augmented-Lagrangian multipliers set (update_multipliers): the physics "
+                             "term is then not a Gaussian on the defects, so it has no evidence to maximize; call "
+                             "network.reset_multipliers() first, or tune the priors only")
         hist = []
         t0 = time.time()
         frozen = set()

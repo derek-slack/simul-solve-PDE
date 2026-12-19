@@ -6,14 +6,17 @@ Data: N = 2000 points drawn at random from the 256 x 100 reference solution (bur
 (noise = 0.01 * std(u) * randn, as in the original code). No initial or boundary conditions are given to either
 method. Both start from lambda1 = 0, lambda2 = exp(-6), as in the original code.
 
-Collocation: U on a 100 x (255 * nx_factor + 1) grid (every data point is a grid node), Hermite-Simpson in time,
-central differences in space, scattered-data term, 'integral' scaling, Gauss-Newton. A weak roughness prior on the
-unobserved initial state stands in for a network's built-in smoothness (diffusion leaves its fine scales
-undetermined by later data).
+Collocation: U on a space-time grid, Hermite-Simpson in time, central differences in space, scattered-data term
+(cubic Hermite in time, cubic Lagrange in space: the data need not lie on nodes), 'integral' scaling, Gauss-Newton
+(Levenberg-Marquardt). The default run starts from a forward solve on a uniform grid coarser than the data, then
+refines on grids placed from each solution (--adapt in x, --time-nodes in t), so the final nodes do not coincide with
+the reference grid. A weak roughness prior on the unobserved initial state stands in for a network's built-in
+smoothness (diffusion leaves its fine scales undetermined by later data); --tune-prior sets it by the evidence.
 
-PINN: 9 layers x 20 tanh neurons; loss = mean (u - data)^2 + mean f^2 at the data points, as in the original code.
-
-Both use the same L-BFGS (optax, float64) on the same machine. Errors are recorded against wall time.
+PINN: 9 layers x 20 tanh neurons; loss = mean (u - data)^2 + mean f^2 at the data points, as in the original code,
+trained with L-BFGS (optax, float64). Both run on the same machine; errors are recorded against wall time. The field
+error is measured on the 256 x 100 reference grid for both (the collocation solution evaluated there by its own
+Hermite cubic in time and a cubic spline in space).
 
     python burgers_inverse.py --method colloc --noise 0.0
     python burgers_inverse.py --method pinn --noise 0.01 --seed 1

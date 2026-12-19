@@ -14,7 +14,11 @@ objective combines
 
 weighted by `p_weight`, `d_weight`, `bc_weight` and `ic_weight` (all 1 by default). Spatial derivatives are
 second-order central differences; boundary conditions supply the ghost values beyond each end of the grid.
-Everything is JAX, and the fit runs inside `jax.lax.while_loop` with optax L-BFGS.
+Everything is JAX. Two solvers: Gauss–Newton (Levenberg–Marquardt on a sparse Jacobian built from colored JVPs,
+`solver='gauss-newton'`; the one used for every result in `examples_pinn_paper`) and optax L-BFGS inside
+`jax.lax.while_loop`, which needs only gradients but converges slowly on stiff collocation problems. Run with
+`jax.config.update('jax_enable_x64', True)`: the collocation systems are badly scaled, and the library warns in
+float32.
 
 `Network` holds the physics (states, parameters, equations, conditions, data). `Mesh` holds the discretization:
 physics grids, each state's data grid, and the interpolation between them.
@@ -72,7 +76,7 @@ over `Data Min Max`. `'Custom'` takes coordinates:
 ```python
 Mesh({'spacing': 'Custom'}).build_from_network(
     net,
-    custom_spacing_physics={'t': t_nodes},                  # time may be non-uniform; space must be uniform
+    custom_spacing_physics={'t': t_nodes},                  # any dimension; space smoothly stretched (equidistribute)
     custom_spacing_data={'U': {'t': t_sensor, 'z': z_sensor}})
 ```
 

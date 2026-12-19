@@ -9,13 +9,13 @@ description = "Simultaneous state and parameter estimation for PDEs by direct co
 readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
-dependencies = ["jax", "optax", "sympy", "numpy"]
+dependencies = ["jax", "optax", "sympy", "numpy>=2.0", "scipy>=1.12"]
 
 [project.optional-dependencies]
 forward = ["diffrax"]
-fast = ["pypardiso"]  # sparse direct solver for the Gauss-Newton solver
+fast = ["pypardiso>=0.4.7,<0.5"]  # sparse direct solver for Gauss-Newton (SPDSolver uses its phase API: pinned)
 test = ["pytest", "diffrax"]
-examples = ["matplotlib", "scipy", "diffrax"]
+examples = ["matplotlib", "diffrax"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

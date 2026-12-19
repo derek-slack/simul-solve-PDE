@@ -467,6 +467,10 @@ class Network:
         approximate grid-independent integrals, and p_weight, bc_weight and ic_weight keep their meaning when the
         mesh is refined.
         """
+        if not jax.config.jax_enable_x64:
+            warnings.warn("JAX is running in float32: the collocation systems are badly scaled (penalty weights of "
+                          "1e6 and more), and Gauss-Newton and L-BFGS lose accuracy or stall; call "
+                          "jax.config.update('jax_enable_x64', True) before creating arrays", stacklevel=2)
         if method not in ("Hermite-Simpson", "trapezoid"):
             raise NotImplementedError(f"unknown method '{method}'")
         if scaling not in ("raw", "integral"):
@@ -513,11 +517,7 @@ class Network:
                         node = a[..., 0:1] if side == "left" else a[..., -1:]
                         r2 = jnp.square(node - cond.boundary_value(a, t, theta, inputs))
                         if self.scaling == "integral":  # over time and the other spatial dimensions
-                            w = _bcast(jnp.asarray(_trapz_weights(np.asarray(t))), r2)
-                            for d2 in st.bc:
-                                if d2 != dim:
-                                    w = w * self.mesh.grid[d2]["spacing"]
-                            r2 = r2 * w
+                            r2 = r2 * self._face_weights(st, dim)
                         total = total + jnp.sum(r2)
         return total
 
@@ -533,6 +533,16 @@ class Network:
                 r2 = r2 * self._space_weights(s)
             total = total + jnp.sum(r2)
         return total
+
+    def _face_weights(self, st, dim):
+        """Trapezoid weights over a boundary face (dimension dim fixed): time and the other spatial dimensions, in
+        the order of the state's axes with dim moved last (length 1), as the boundary residuals are laid out. On a
+        stretched grid or along a 2-D edge these are the true quadrature weights of the face."""
+        w = _trapz_weights(np.asarray(self.t_nodes))
+        for d2 in list(st.axes_map)[1:]:
+            if d2 != dim:
+                w = np.multiply.outer(w, _trapz_weights(np.asarray(self.mesh.grid[d2]["coords"])))
+        return jnp.asarray(w[..., None])
 
     def _space_weights(self, s):
         """Trapezoid quadrature weights over the spatial grid of state s (1.0 for a state with no space)."""
@@ -741,11 +751,7 @@ class Network:
                         node = a[..., 0:1] if side == "left" else a[..., -1:]
                         r = node - cond.boundary_value(a, t, theta, inputs)
                         if self.scaling == "integral":
-                            w = _bcast(jnp.asarray(_trapz_weights(np.asarray(t))), r)
-                            for d2 in st.bc:
-                                if d2 != dim:
-                                    w = w * self.mesh.grid[d2]["spacing"]
-                            r = r * jnp.sqrt(w)
+                            r = r * jnp.sqrt(self._face_weights(st, dim))
                         labels.append("boundary")
                         parts.append(jnp.sqrt(self.bc_weight) * r.ravel())
         # initial
@@ -832,7 +838,7 @@ class Network:
 
     def residual_space_anchors(self, data=None):
         """(anchors, periods): for each entry of residuals() a spatial node (one index per spatial dimension, array
-        of shape (n_residuals, n_dims)) such that every state node it uses lies within SPACE_RADIUS nodes of it in
+        of shape (n_residuals, n_dims)) such that every state node it uses lies within a fixed reach of it (measured by gauss_newton) in
         each dimension (see gauss_newton), and per dimension the period (n - 1 nodes: the end nodes are one point) if
         it is periodic for every state, else None. Returns None where no such anchor exists: observations (arbitrary
         functions of the state), states on different spatial grids, or a dimension periodic for some states only;
@@ -1120,7 +1126,8 @@ class Mesh:
 
     spacing 'Regular': linspace over each dimension's 'Physics Min Max' ('Num PLP' nodes) and, per state, over its
     'Data Min Max' ('Num DLP' points). 'Custom': coordinates given as arrays,
-        custom_spacing_physics = {dim: array}                       (time may be non-uniform; space must be uniform)
+        custom_spacing_physics = {dim: array}                       (time: any increasing nodes; space: uniform or a
+                                                                     smooth stretching, as from equidistribute())
         custom_spacing_data = {state: {dim: array}} or {dim: array} (the latter applies to every state with data)
     Dimensions missing from the custom dicts fall back to 'Regular'.
 
@@ -1240,11 +1247,19 @@ class Mesh:
 
 # ------------------------------------------------------------------------------------------------------- solver
 class Solver:
+    DEFAULTS = {"l-bfgs": {"atol": 1e-6, "maxiter": 10000},          # gradient-norm tolerance
+                "gauss-newton": {"atol": 1e-10, "maxiter": 100}}     # relative decrease of the loss
+
     def __init__(self, network: Network, solver="l-bfgs", solver_options=None):
-        self._set_options(solver_options or {})
+        """solver 'l-bfgs' (gradient only, in a lax.while_loop: everything on the device) or 'gauss-newton'
+        (Levenberg-Marquardt with a sparse Jacobian, gauss_newton.py: tens of iterations where L-BFGS may need
+        thousands on stiff collocation problems). solver_options: 'maxiter' and 'atol', with defaults per solver
+        (Solver.DEFAULTS); for L-BFGS atol bounds the gradient norm, for Gauss-Newton the relative decrease of the
+        loss (and its square root the relative step)."""
         if solver not in ("l-bfgs", "gauss-newton"):
             raise NotImplementedError(f"solver '{solver}'")
         self.method = solver
+        self._set_options(solver_options or {})
         import optax
         import optax.tree
 
@@ -1271,27 +1286,33 @@ class Solver:
         self.obj_func = network.obj_func
 
     def _set_options(self, options_dict):
-        options = {"atol": 1e-6, "maxiter": 10000}
+        options = dict(self.DEFAULTS[self.method])
         options.update(options_dict)  # the caller's settings win over the defaults
         self.options = options
         self.max_iter = options["maxiter"]
         self.tol = options["atol"]
 
     def fit(self, x0, data=None):
-        """Minimize the network's loss from x0. 'gauss-newton' (Levenberg-Marquardt with a sparse Jacobian, see
-        gauss_newton.py) uses options maxiter (default 100 there) and atol as its relative tolerance."""
+        """Minimize the network's loss from x0. self.result records the iterations, the loss and whether the
+        tolerance was met ('converged'); a fit that stopped for any other reason gives a warning."""
         if self.method == "gauss-newton":
             from .gauss_newton import levenberg_marquardt
-            x, hist = levenberg_marquardt(self.network, x0, data, max_iter=self.options.get("maxiter", 100),
-                                          tol=self.options.get("atol", 1e-10),
+            x, hist = levenberg_marquardt(self.network, x0, data, max_iter=self.max_iter, tol=self.tol,
                                           verbose=self.options.get("verbose", False))
             self.history = hist
-            self.result = {"iterations": hist[-1]["iter"], "loss": hist[-1]["loss"]}
+            self.result = {"iterations": hist[-1]["iter"], "loss": hist[-1]["loss"], "status": hist[-1]["status"],
+                           "converged": hist[-1]["status"] == "converged"}
+            if not self.result["converged"]:
+                warnings.warn(f"Gauss-Newton stopped without meeting the tolerance: {hist[-1]['status']}",
+                              stacklevel=2)
             return jnp.asarray(x)
         import optax.tree
         fun = lambda x: self.obj_func(x, data)
         final, state = self.run_opt(jnp.asarray(x0), fun, self.opt, max_iter=self.max_iter, tol=self.tol)
-        self.result = {"iterations": int(optax.tree.get(state, "count")),
-                       "grad_norm": float(optax.tree.norm(optax.tree.get(state, "grad"))),
-                       "loss": float(fun(final))}
+        grad_norm = float(optax.tree.norm(optax.tree.get(state, "grad")))
+        self.result = {"iterations": int(optax.tree.get(state, "count")), "grad_norm": grad_norm,
+                       "loss": float(fun(final)), "converged": grad_norm < self.tol}
+        if not self.result["converged"]:
+            warnings.warn(f"L-BFGS reached maxiter = {self.max_iter} with gradient norm {grad_norm:.2e} > atol "
+                          f"= {self.tol:g}; consider solver='gauss-newton'", stacklevel=2)
         return final

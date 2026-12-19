@@ -740,21 +740,29 @@ def test_two_dimensional_prior_rank_matches_dense():
 
 @pytest.mark.parametrize("time_block,coarsen", [(1, 1), (3, 1), (1, 5)])
 def test_block_cg_matches_direct_solve(time_block, coarsen):
-    """Levenberg-Marquardt with the block-preconditioned CG step reaches the same fit as with the direct solve."""
-    from simul_solve.gauss_newton import levenberg_marquardt
-    out = {}
-    for linear in ("direct", "cg"):
-        net = burgers2d_net(11, 9)  # with coarsen=5 only x is coarsened ((9 - 1) is not divisible by 5)
-        rng = np.random.default_rng(2)
-        x0 = net._vec_to_flat({"U": 0.3 + 0.01 * rng.normal(size=(5, 11, 9)),
-                               "V": 0.1 + 0.01 * rng.normal(size=(5, 11, 9))}, {"nu": 0.05})
-        x, hist = levenberg_marquardt(net, x0, max_iter=40, tol=1e-14, linear=linear, time_block=time_block,
-                                      cg_rtol=1e-10, coarsen=coarsen)
-        out[linear] = (np.asarray(x), hist[-1]["loss"], hist[-1].get("timing", {}).get("cg_iterations"))
-    assert np.isclose(out["cg"][1], out["direct"][1], rtol=1e-6), (out["cg"][1], out["direct"][1])
-    states_cg, states_dir = out["cg"][0][1:], out["direct"][0][1:]  # the random data leave nu unidentifiable
-    assert np.max(np.abs(states_cg - states_dir)) < 1e-3, np.max(np.abs(states_cg - states_dir))
-    assert out["cg"][2] and max(out["cg"][2]) < 2000
+    """The block-preconditioned CG step equals the direct solve of the damped normal equations, at several
+    dampings, and Levenberg-Marquardt runs with it."""
+    import scipy.sparse as sps
+    from simul_solve.gauss_newton import BlockCG, SPDSolver, SparseJacobian, levenberg_marquardt
+    net = burgers2d_net(11, 9)  # with coarsen=5 only x is coarsened ((9 - 1) is not divisible by 5)
+    rng = np.random.default_rng(2)
+    x0 = np.asarray(net._vec_to_flat({"U": 0.3 + 0.01 * rng.normal(size=(5, 11, 9)),
+                                      "V": 0.1 + 0.01 * rng.normal(size=(5, 11, 9))}, {"nu": 0.05}))
+    jac = SparseJacobian(net)
+    J = jac(x0)
+    g = J.T @ np.asarray(jac.f(x0))
+    A = (J.T @ J).tocsr()
+    lin, cg = SPDSolver(), BlockCG(jac, time_block=time_block, rtol=1e-12, coarsen=coarsen)
+    d = cg.prepare(J)
+    for mu in (1e-3, 1e-1, 10.0):
+        direct = lin.solve(A + sps.diags(mu * d), -g)
+        iterative = cg.solve(-g, mu)
+        assert np.linalg.norm(iterative - direct) < 1e-8 * np.linalg.norm(direct)
+    assert cg.failures == 0 and max(cg.iterations) < 2000
+    lin.close()
+    cg.close()
+    x, hist = levenberg_marquardt(net, x0, max_iter=5, linear="cg", time_block=time_block, coarsen=coarsen)
+    assert hist[-1]["loss"] < hist[0]["loss"] and "status" in hist[-1]
 
 
 # ----------------------------------------------------------------------------------------------- time adaptivity
@@ -899,3 +907,74 @@ def test_refine_builds_transfers_and_solves_each_stage():
     ref = exact(np.asarray(out.t_nodes), np.asarray(out.coords["x"]), np.asarray(out.coords["y"]))
     assert abs(float(th["k"]) - 1.5) < 1e-12 and np.max(np.abs(np.asarray(X["U"]) - ref)) < 1e-10
     assert len(recs[0]["coords"]["y"]) == 5 and "x_ratio" in recs[0]["info"]
+
+
+@pytest.mark.parametrize("kind", ["sixth", "nonlocal", "second"])
+def test_jacobian_coloring_follows_the_equations_reach(kind):
+    """The coloring reach is measured from the equations, and each Jacobian is checked against a random JVP: a
+    sixth derivative (three nested second differences) and a nonlocal term (the spatial mean) give the exact
+    Jacobian, not a silently wrong one."""
+    from simul_solve.gauss_newton import SparseJacobian
+    import warnings as w
+    net = Network()
+    net.create_states(["U"], [["t", "x"]], [[[0, 1], [0, 1]]], [{"Num PLP": 6, "Num DLP": 0}],
+                      [[{"Num PLP": 6}, {"Num PLP": 61}]])
+    net.create_parameters(["a"])
+    net.set_grid()
+    net.set_boundary_condition("U", "x", Periodic())
+
+    def f(t, X, th, inputs, ops):
+        u = X["U"]
+        if kind == "sixth":
+            return th["a"] * ops.d(ops.d(ops.d(u, "xx", like="U"), "xx", like="U"), "xx", like="U")
+        if kind == "nonlocal":
+            return ops.d(u, "xx", like="U") - th["a"] * jnp.mean(u, axis=1, keepdims=True) * u
+        return th["a"] * ops.d(u, "xx", like="U") - u ** 3
+
+    net.set_physics_equation("U", f)
+    net.set_initial_roughness("U", 1.0)
+    net.discretize(scaling="integral")
+    rng = np.random.default_rng(1)
+    x = np.asarray(net._vec_to_flat({"U": rng.normal(size=(6, 61))}, {"a": 0.3}))
+    jac = SparseJacobian(net, batch=16)
+    with w.catch_warnings(record=True) as caught:
+        w.simplefilter("always")
+        J = jac(x).toarray()
+    Jd = np.asarray(jax.jacfwd(lambda p: net.residuals(p))(jnp.asarray(x)))
+    assert np.max(np.abs(J - Jd)) < 1e-10 * np.max(np.abs(Jd))
+    if kind == "sixth":
+        assert jac.anchor is not None and jac.reach[0] >= 3
+    if kind == "nonlocal":
+        assert jac.anchor is None  # every node is within reach of every residual: colored in time only
+    if kind == "second":
+        assert jac.anchor is not None and jac.reach[0] <= 2 and not caught
+
+
+def test_solver_defaults_follow_the_method():
+    net, _ = cubic_net({"t": np.linspace(0, 1, 4), "x": np.linspace(-1, 1, 5), "y": np.linspace(0, 1, 4)})
+    assert Solver(net, "gauss-newton").max_iter == 100 and Solver(net, "gauss-newton").tol == 1e-10
+    assert Solver(net, "l-bfgs").max_iter == 10000 and Solver(net, "l-bfgs").tol == 1e-6
+    assert Solver(net, "gauss-newton", {"maxiter": 7}).max_iter == 7
+
+
+def test_boundary_face_weights_are_trapezoid_quadrature():
+    """On a stretched second dimension the face weights integrate 1 over time x that dimension exactly."""
+    net = Network()
+    y = np.sort(np.r_[0.0, 1.0, np.linspace(0.05, 0.95, 9) ** 2])
+    net.create_states(["U"], [["t", "x", "y"]], [[[0, 2], [0, 1], [0, 1]]], [{"Num PLP": 5, "Num DLP": 0}],
+                      [[{"Num PLP": 5}, {"Num PLP": 6}, {"Num PLP": 11}]])
+    net.set_grid({"y": y})
+    w = np.asarray(net._face_weights(net.states["U"], "x"))
+    assert w.shape == (5, 11, 1) and np.isclose(w.sum(), 2.0 * 1.0)
+    assert np.allclose(w[2, :, 0], 0.5 * 0.5 * np.r_[y[1] - y[0], y[2:] - y[:-2], y[-1] - y[-2]])  # dt = 0.5
+
+
+def test_physics_tuning_refused_with_multipliers():
+    from simul_solve.gauss_newton import Session
+    net = burgers2d_net(9, 7)
+    x = np.asarray(net._vec_to_flat({"U": np.zeros((5, 9, 7)), "V": np.zeros((5, 9, 7))}, {"nu": 0.05}))
+    net.update_multipliers(jnp.asarray(x))
+    ses = Session(net)
+    with pytest.raises(ValueError):
+        ses.tune(x, roughness=False, physics=True)
+    ses.close()
