@@ -26,34 +26,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 def fit(seed, noise, factors, weights, rough_sigma):
     D = B.load_data(noise, seed)
-    captured = {}
-    orig = B.build_colloc
-
-    def build(*a, **k):  # keep the last network built, to run the diagnostics on it
-        net = orig(*a, **k)
-        captured["net"] = net
-        return net
-
-    B.build_colloc = build
-    try:
-        import jax.numpy as jnp
-        from simul_solve import gauss_newton
-        lm = gauss_newton.levenberg_marquardt
-
-        def lm_keep(net, x, **kw):
-            xx, h = lm(net, x, **kw)
-            captured["x"] = xx
-            return xx, h
-
-        B.levenberg_marquardt = lm_keep
-        t0 = time.time()
-        hist, u_err, _ = B.run_colloc(D, noise, factors, weights, 50, rough_sigma=rough_sigma)
-        t_fit = time.time() - t0
-    finally:
-        B.build_colloc = orig
-        B.levenberg_marquardt = lm
     t0 = time.time()
-    d = diagnostics(captured["net"], captured["x"], probes=30, seed=seed)
+    hist, u_err, _, (net, x) = B.run_colloc(D, noise, factors, weights, 50, rough_sigma=rough_sigma)
+    t_fit = time.time() - t0
+    t0 = time.time()
+    d = diagnostics(net, x, probes=30, seed=seed)
     d.update(seed=seed, u_err=u_err, t_fit=t_fit, t_diag=time.time() - t0)
     return d
 

@@ -341,9 +341,18 @@ class Network:
     # --------------------------------------------------------------------------------------------- grid
     def set_grid(self, coords=None):
         """Build the mesh: regular, or with the physics node coordinates of some dimensions given, e.g.
-        coords={'x': nodes}. A spatial dimension may be non-uniform (a stretched grid, see Ops.d): its nodes must be a
-        smooth function of a uniform index, as from equidistribute()."""
+        coords={'t': t_nodes, 'x': nodes}. Given coordinates define the grid: their number of nodes replaces the
+        'Num PLP' each state was created with. A spatial dimension may be non-uniform (a stretched grid, see Ops.d):
+        its nodes must be a smooth function of a uniform index, as from equidistribute(). Time nodes may be spaced
+        freely (place_time_nodes). Call it before adding data, priors and boundary conditions that depend on the
+        grid, and before discretize()."""
         if coords:
+            for st in self.states.values():
+                for d, dim in st.dimensions.items():
+                    if d in coords:
+                        dim.options["Num PLP"] = int(np.size(coords[d]))
+                st.grid_shape = tuple(dim.options["Num PLP"] for dim in st.dimensions.values())
+                st.n_points = int(np.prod(st.grid_shape))
             Mesh({"spacing": "Custom"}).build_from_network(self, custom_spacing_physics=coords)
         else:
             Mesh({"spacing": "Regular"}).build_from_network(self)
@@ -590,6 +599,66 @@ class Network:
                 axes = tuple(range(1, R.ndim))
                 total = total + (jnp.sum(jnp.square(R) * w, axis=axes) if axes else jnp.square(R))
         return np.asarray(jnp.sqrt(total / 2.0))
+
+    def evaluate(self, x, t=None, coords=None):
+        """The states of solution x on the tensor grid t x coords (default: this network's own nodes), as a dict of
+        arrays shaped (len(t), len(coords[d]), ...). In time each interval's Hermite cubic is used, with the slopes
+        from the collocated equations: the polynomial the collocation itself fits, so values between the nodes are
+        the solution's own, not an added interpolation. In space a cubic spline through the nodes (periodic where
+        both ends of a dimension are Periodic). Points must lie inside the grid."""
+        X, theta = self._flat_to_vec(jnp.asarray(x))
+        t_old = np.asarray(self.t_nodes)
+        if t is None:
+            out = {k: np.asarray(v) for k, v in X.items()}
+        else:
+            t = np.asarray(t, float)
+            span = t_old[-1] - t_old[0]
+            if t.min() < t_old[0] - 1e-9 * span or t.max() > t_old[-1] + 1e-9 * span:
+                raise ValueError(f"times outside the grid [{t_old[0]:g}, {t_old[-1]:g}]")
+            F = self.colloc_rhs(self.t_nodes, X, self._theta_full(theta))
+            out = {k: np.asarray(v) for k, v in self.states_at(jnp.asarray(t), X, F).items()}
+        if not coords:
+            return out
+        from scipy.interpolate import CubicSpline
+        for name, st in self.states.items():
+            v = out[name]
+            for d, axis in st.axes_map.items():
+                if d == "t" or d not in coords:
+                    continue
+                xo, xn = np.asarray(self.coords[d]), np.asarray(coords[d], float)
+                if xo.shape == xn.shape and np.allclose(xo, xn, rtol=0, atol=1e-14 * (xo[-1] - xo[0])):
+                    continue
+                span = xo[-1] - xo[0]
+                if xn.min() < xo[0] - 1e-9 * span or xn.max() > xo[-1] + 1e-9 * span:
+                    raise ValueError(f"'{d}' points outside the grid [{xo[0]:g}, {xo[-1]:g}]")
+                periodic = all(isinstance(c, Periodic) for c in st.bc[d])
+                if periodic:  # the two end nodes are one point
+                    v = np.array(v, copy=True)
+                    first = [slice(None)] * v.ndim
+                    last = [slice(None)] * v.ndim
+                    first[axis], last[axis] = 0, -1
+                    avg = 0.5 * (v[tuple(first)] + v[tuple(last)])
+                    v[tuple(first)] = avg
+                    v[tuple(last)] = avg
+                v = CubicSpline(xo, v, axis=axis, bc_type="periodic" if periodic else "not-a-knot")(xn)
+            out[name] = v
+        return out
+
+    def transfer(self, x, new, parameters=None):
+        """Solution x of this network as a starting point for network `new` (the same model on another grid): its
+        states on new's nodes (evaluate) and its parameters, in physical units. Parameters that only `new` has are
+        taken from `parameters` (a dict). Returns new's decision vector."""
+        _, theta = self._flat_to_vec(jnp.asarray(x))
+        theta = {k: float(v) for k, v in theta.items()}
+        theta.update(parameters or {})
+        missing = [p for p in new.parameters if p not in theta]
+        if missing:
+            raise ValueError(f"no value for parameters {missing}: give them in `parameters`")
+        missing = [s for s in new.states if s not in self.states]
+        if missing:
+            raise ValueError(f"states {missing} are not in this network")
+        X = self.evaluate(x, np.asarray(new.t_nodes), new.coords)
+        return new._vec_to_flat({k: X[k] for k in new.states}, {p: theta[p] for p in new.parameters})
 
     def states_at(self, t_query, X, Xdot):
         """States at arbitrary times inside the grid, by the cubic Hermite polynomial through the nodes."""

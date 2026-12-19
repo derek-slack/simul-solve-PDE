@@ -802,3 +802,100 @@ def test_time_adapted_grid_reduces_the_collocation_error():
     net2 = decay_net(nodes)
     e1 = net2.collocation_error(net2._vec_to_flat({"U": np.tile(u(nodes)[:, None], (1, 5))}, {}))
     assert e1.max() < 0.7 * e0.max(), (e0.max(), e1.max())
+
+
+# ------------------------------------------------------------------------------- evaluate, transfer, refine
+def cubic_net(coords, param=True, periodic=False):
+    """u(t, x, y) = (1 + t^3) g(x) h(y) with u_t from the equation, so the slopes at the nodes are exact."""
+    from simul_solve.adapt import adapt_grid  # noqa: F401  (import check)
+    net = Network()
+    n = {d: len(c) for d, c in coords.items()}
+    net.create_states(["U"], [["t", "x", "y"]], [[[0.0, 1.0], [-1.0, 1.0], [0.0, 1.0]]],
+                      [{"Num PLP": n["t"], "Num DLP": 0}], [[{"Num PLP": n["t"]}, {"Num PLP": n["x"]}, {"Num PLP": n["y"]}]])
+    if param:
+        net.create_parameters(["k"], transforms={"k": "log"})
+    net.set_grid(coords)
+    if periodic:
+        net.set_boundary_condition("U", "y", Periodic())
+    g = lambda x: x ** 3 - 0.5 * x + 0.2
+    h = (lambda y: np.sin(2 * np.pi * y)) if periodic else (lambda y: 1 + y ** 2)
+    xs, ys = np.asarray(coords["x"]), np.asarray(coords["y"])
+    gh = jnp.asarray(g(xs)[:, None] * h(ys)[None, :])
+    net.set_physics_equation("U", lambda t, X, th, inputs, ops: 3 * t[:, None, None] ** 2 * gh[None])
+    net.discretize()
+    exact = lambda t, x, y: (1 + t[:, None, None] ** 3) * g(x)[None, :, None] * h(y)[None, None, :]
+    return net, exact
+
+
+def test_set_grid_coordinates_define_the_node_count():
+    net, _ = cubic_net({"t": np.linspace(0, 1, 7), "x": np.linspace(-1, 1, 9), "y": np.linspace(0, 1, 5)})
+    assert net.states["U"].grid_shape == (7, 9, 5)
+
+
+def test_transfer_is_exact_for_cubics_in_time_and_space():
+    """Hermite cubic in time (slopes from the equation) and cubic splines in space carry a field cubic in t and x
+    and quadratic in y over to another, non-uniform grid exactly, with the parameter in physical units."""
+    t1, t2 = np.linspace(0, 1, 6), np.sort(np.r_[0, 1, np.random.default_rng(0).uniform(0, 1, 9)])
+    old, exact = cubic_net({"t": t1, "x": np.linspace(-1, 1, 9), "y": np.linspace(0, 1, 6)})
+    new, _ = cubic_net({"t": t2, "x": np.sort(np.r_[-1, 1, np.linspace(-0.97, 0.9, 11) ** 3]),
+                        "y": np.linspace(0, 1, 8)})
+    x_old = old._vec_to_flat({"U": exact(t1, np.asarray(old.coords["x"]), np.asarray(old.coords["y"]))}, {"k": 2.5})
+    x_new = old.transfer(x_old, new)
+    X, th = new._flat_to_vec(x_new)
+    assert abs(float(th["k"]) - 2.5) < 1e-12
+    ref = exact(t2, np.asarray(new.coords["x"]), np.asarray(new.coords["y"]))
+    assert np.max(np.abs(np.asarray(X["U"]) - ref)) < 1e-12
+    with pytest.raises(ValueError):
+        old.evaluate(x_old, t=np.array([1.5]))
+
+
+def test_transfer_periodic_dimension_uses_a_periodic_spline():
+    old, exact = cubic_net({"t": np.linspace(0, 1, 4), "x": np.linspace(-1, 1, 5), "y": np.linspace(0, 1, 33)},
+                           param=False, periodic=True)
+    x_old = old._vec_to_flat({"U": exact(np.linspace(0, 1, 4), np.linspace(-1, 1, 5), np.linspace(0, 1, 33))}, {})
+    y = np.linspace(0, 1, 50)
+    U = old.evaluate(x_old, coords={"y": y})["U"]
+    err = np.max(np.abs(U - exact(np.linspace(0, 1, 4), np.linspace(-1, 1, 5), y)))
+    assert err < 2e-5 and np.allclose(U[..., 0], U[..., -1], atol=1e-12)
+
+
+def test_adapt_grid_space_and_time():
+    from simul_solve import adapt_grid
+    t = np.linspace(0, 1, 21)
+    net = one_d_network(101, n_t=21, z_range=(-1.0, 1.0))
+    z = np.asarray(net.coords["z"])
+    U = np.tanh((z[None, :] - 0.3 * t[:, None]) / 0.03)
+    net.set_physics_equation("U", lambda t, X, th, u, ops: 0.0 * X["U"])
+    net.discretize()
+    x = net._vec_to_flat({"U": U}, {})
+    coords, info = adapt_grid(net, x, space=41)
+    assert set(coords) == {"t", "z"} and np.array_equal(coords["t"], t) and len(coords["z"]) == 41
+    assert info["z_ratio"] <= 1.2 + 1e-9
+    dz = np.diff(coords["z"])
+    zm = 0.5 * (coords["z"][1:] + coords["z"][:-1])
+    assert dz[(zm > -0.05) & (zm < 0.35)].mean() < 0.5 * dz[np.abs(zm) > 0.6].mean()
+    coords, info = adapt_grid(net, x, time_nodes=11)
+    assert len(coords["t"]) == 11 and np.array_equal(coords["z"], z) and info["t_ratio"] <= 2.0 + 1e-9
+    with pytest.raises(ValueError):
+        adapt_grid(net, x, space={"q": 5})
+
+
+def test_refine_builds_transfers_and_solves_each_stage():
+    from simul_solve import refine
+    t1 = np.linspace(0, 1, 5)
+    net, exact = cubic_net({"t": t1, "x": np.linspace(-1, 1, 7), "y": np.linspace(0, 1, 5)})
+    x = net._vec_to_flat({"U": exact(t1, np.linspace(-1, 1, 7), np.linspace(0, 1, 5))}, {"k": 1.5})
+    calls = []
+
+    def solve(n, x0):
+        calls.append(n)
+        return x0, [{"loss": float(n.obj_func(x0))}]
+
+    out, x_out, recs = refine(lambda c: cubic_net(c)[0], net, x,
+                              [{"space": {"x": 13}}, {"space": 9, "time_nodes": 8}], solve=solve, verbose=False)
+    assert len(calls) == 2 and out is calls[-1]
+    assert out.states["U"].grid_shape == (8, 9, 9)
+    X, th = out._flat_to_vec(jnp.asarray(x_out))
+    ref = exact(np.asarray(out.t_nodes), np.asarray(out.coords["x"]), np.asarray(out.coords["y"]))
+    assert abs(float(th["k"]) - 1.5) < 1e-12 and np.max(np.abs(np.asarray(X["U"]) - ref)) < 1e-10
+    assert len(recs[0]["coords"]["y"]) == 5 and "x_ratio" in recs[0]["info"]

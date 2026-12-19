@@ -139,6 +139,38 @@ net.loss_terms(p, {'U': u_data})                    # each term at the solution
 `solver.result` records iterations, final gradient norm and loss. If `iterations` equals `maxiter`, the fit has not
 converged; large `d_weight`/`p_weight` ratios make the problem harder for L-BFGS.
 
+### Refining the grid from the solution
+
+Write the model once as a function of its node coordinates, solve on a coarse grid, then let `refine` place new
+nodes from each solution and carry the solution over as the next starting point:
+
+```python
+from simul_solve import Network, refine
+from simul_solve.gauss_newton import levenberg_marquardt
+
+def build(coords, p_weight=1e6):          # coords = {'t': ..., 'x': ...}
+    net = Network()
+    ...                                    # create_states, create_parameters
+    net.set_grid(coords)                   # the coordinates set the node counts
+    ...                                    # equations, data, priors, boundary conditions
+    net.discretize(scaling='integral')
+    net.p_weight = p_weight
+    return net
+
+net = build({'t': np.linspace(0, 1, 100), 'x': np.linspace(-1, 1, 65)})
+x, _ = levenberg_marquardt(net, x0)
+net, x, records = refine(build, net, x, [{'space': 129}, {'space': 257, 'time_nodes': 50}])
+U = net.evaluate(x, t_query, {'x': x_query})['U']   # the solution anywhere inside the grid
+```
+
+Spatial nodes go where the states are steep (`equidistribute`), time nodes where the collocation leaves the largest
+physics residual between its collocation points (`Network.collocation_error`, `place_time_nodes`); both keep
+neighbouring steps within a set ratio. A stage may instead give explicit nodes, `{'coords': {'x': ...}}`, and
+`build` arguments, `{'build': {'p_weight': 1e8}}`; `solve=` swaps in another optimizer. The pieces are public too:
+`adapt_grid(net, x, space=..., time_nodes=...)` returns the new coordinates, `net.transfer(x, new_net)` the
+starting point on another grid, and `net.evaluate(x, t, coords)` the states on any tensor grid (Hermite cubic in
+time, cubic spline in space).
+
 ## Notes
 
 - Time is the first axis of every state.

@@ -30,10 +30,10 @@ jax.config.update("jax_enable_x64", os.environ.get("X64", "1") == "1")  # X64=0:
 import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
 import scipy.io  # noqa: E402
-from scipy.interpolate import CubicSpline, griddata  # noqa: E402
+from scipy.interpolate import griddata  # noqa: E402
 
 from common import flatten, init_mlp, lbfgs_history, mlp  # noqa: E402
-from simul_solve import Network, Unknown, equidistribute, place_time_nodes  # noqa: E402
+from simul_solve import Network, Unknown  # noqa: E402
 from simul_solve.gauss_newton import levenberg_marquardt  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -57,21 +57,14 @@ def errors(l1, l2):
 
 
 # ----------------------------------------------------------------------------------------------- collocation
-def build_colloc(D, noise, nx_factor, rough_sigma, x_nodes=None, free_ends=False, t_nodes=None):
-    """x_nodes: physics node coordinates (a stretched grid); otherwise a uniform grid set by nx_factor.
-    t_nodes: time nodes (placed by the collocation error); otherwise the data's 100 times."""
-    nt = len(t_nodes) if t_nodes is not None else D["t"].size
-    nx = len(x_nodes) if x_nodes is not None else int(round((D["x"].size - 1) * nx_factor)) + 1
+def build_colloc(D, noise, rough_sigma, coords, free_ends=False, p_weight=1e6):
+    """The model on node coordinates coords = {'t': ..., 'x': ...} (uniform or adapted)."""
+    nt, nx = len(coords["t"]), len(coords["x"])
     net = Network()
     net.create_states(["U"], [["t", "x"]], [[[D["t"][0], D["t"][-1]], [-1.0, 1.0]]],
                       [{"Num PLP": nt, "Num DLP": 0}], [[{"Num PLP": nt}, {"Num PLP": nx}]])
     net.create_parameters(["l1", "l2"], transforms={"l2": "log"})
-    coords = {}
-    if x_nodes is not None:
-        coords["x"] = np.asarray(x_nodes)
-    if t_nodes is not None:
-        coords["t"] = np.asarray(t_nodes)
-    net.set_grid(coords or None)
+    net.set_grid(coords)
     U, P = net.states["U"], net.parameters
     net.set_physics_equation("U", lambda: -P["l1"] * U * U.derivative["x"] + P["l2"] * U.derivative["xx"])
     sigma = max(noise * np.std(D["uq"]), 1e-3)  # clean data: a nominal 1e-3
@@ -82,7 +75,13 @@ def build_colloc(D, noise, nx_factor, rough_sigma, x_nodes=None, free_ends=False
         net.set_boundary_condition("U", "x", Unknown())
         net.set_boundary_roughness("U", 1.0)
     net.discretize("Hermite-Simpson", scaling="integral")
+    net.p_weight = p_weight
     return net
+
+
+def uniform_x(D, nx_factor):
+    """A uniform grid with nx_factor physics nodes per data spacing (fractions: coarser than the data)."""
+    return np.linspace(-1.0, 1.0, int(round((D["x"].size - 1) * nx_factor)) + 1)
 
 
 def estimate_ic(D, x_nodes, t_max=0.02):
@@ -96,150 +95,141 @@ def estimate_ic(D, x_nodes, t_max=0.02):
     return spline(x_nodes), int(m.sum())
 
 
-def states_on(net, x, t_new, x_new):
-    """The fitted U at times t_new and positions x_new: in time by the interval's Hermite cubic (the collocation's own
-    polynomial, slopes from the collocated equations), in space by a cubic spline through the nodes."""
-    X, th = net._flat_to_vec(jnp.asarray(x))
-    F = net.colloc_rhs(net.t_nodes, X, net._theta_full(th))
-    Ut = np.asarray(net.states_at(jnp.asarray(t_new), X, F)["U"])
-    xr = np.asarray(net.coords["x"])
-    return np.stack([CubicSpline(xr, row)(x_new) for row in Ut])
+def field_error(D, net, x):
+    """Relative L2 error of the fitted u on the reference 256 x 100 grid (the solution's own Hermite cubic in time,
+    a cubic spline in space: Network.evaluate)."""
+    U = net.evaluate(x, D["t"], {"x": D["x"]})["U"]
+    return float(np.linalg.norm(U - D["U"]) / np.linalg.norm(D["U"]))
 
 
 def run_colloc(D, noise, factors=(4,), weights=(1e6,), max_iter=50, rough_sigma=10.0, solver="gauss-newton",
                precond=None, lbfgs_iter=20000, stage_time=None, init="forward", al_rounds=0, stage_tol=1e-6,
                adapt=(), adapt_share=0.5, profile=False, tune_prior=False, free_ends=False, tune_iter=25,
                time_nodes=None):
-    """Continuation: solve on the first grid from the data interpolated onto it, then each later stage (a finer grid
-    and/or a larger physics weight) from the previous solution interpolated onto its grid.
+    """Continuation: solve on the first grid, then on each later grid from the previous solution carried over
+    (simul_solve.refine).
 
-    solver 'gauss-newton' (sparse Levenberg-Marquardt) or 'lbfgs' (everything is loss and gradient evaluations: the
-    GPU-friendly path). init 'forward' (default) starts the first grid from a forward solve: the initial state
-    estimated from the earliest data (estimate_ic), integrated with the starting parameters, so the states start smooth
-    and consistent with the discretized equations; 'data' starts from the scattered data interpolated onto the grid.
-    adapt: node counts of stretched grids solved after the uniform ones, each placed by equidistribute() from the
-    previous solution (adapt_share: the fraction of nodes that follow the gradient).
-    time_nodes: with adapt, each adapted stage also gets this many time nodes, placed where the previous solution
-    leaves the largest physics residual between its collocation points (Network.collocation_error,
-    place_time_nodes); otherwise the time nodes stay at the data's times.
-    tune_prior: after the last grid, choose the roughness prior strength by maximizing the Laplace evidence
-    (gauss_newton.Session.tune_roughness), refitting with warm starts on the same mesh.
-    al_rounds > 0: after the last grid has converged, that many augmented-Lagrangian rounds on it
-    (Network.update_multipliers, then minimize again), which enforce the discretized physics exactly so the states
-    cannot follow the noise. precond 'diag' rescales the unknowns for L-BFGS by the square roots of the diagonal of J^T J at
-    the start of each stage (column norms of the Jacobian: computable with the same colored JVPs on a GPU)."""
-    hist, t_off, it_off, prev = [], 0.0, 0, None
-    stages = [(f, w, None) for f, w in zip(factors, weights)] + [(None, weights[-1], n) for n in adapt]
-    prev_net = prev_x = None
-    for k_stage, (f, weight, n_adapt) in enumerate(stages):
-        t_build = time.time()
-        x_nodes = t_new = None
-        if n_adapt and time_nodes:
-            r = prev_net.collocation_error(prev_x)
-            t_new, tratio = place_time_nodes(np.asarray(prev_net.t_nodes), r, time_nodes)
-            dts = np.diff(t_new)
-            print(f"  adapted time grid: {time_nodes} nodes (was {len(prev_net.t_nodes)}), largest interval residual "
-                  f"{r.max():.2e}, steps {dts.min():.4f}..{dts.max():.4f}, neighbour ratio <= {tratio:.2f}",
-                  flush=True)
-        if n_adapt:
-            x_nodes, ratio = equidistribute(prev[0], prev[1], n_adapt, share=adapt_share)
-            f = f"a{n_adapt}"
-            hmin = np.diff(x_nodes).min()
-            print(f"  adapted grid: {n_adapt} nodes, smallest cell {hmin:.2e} (uniform {2 / (n_adapt - 1):.2e}), "
-                  f"neighbour ratio <= {ratio:.2f}", flush=True)
-        net = build_colloc(D, noise, f if not n_adapt else None, rough_sigma, x_nodes, free_ends, t_new)
-        net.p_weight = weight
-        tg, xg = np.meshgrid(np.asarray(net.t_nodes), net.coords["x"], indexing="ij")
-        if prev is None:
-            th0 = {"l1": 0.0, "l2": np.exp(-6.0)}  # the PINN's starting guess
-            if init == "forward":
-                from simul_solve.forward import ForwardSolver
-                ic, n_ic = estimate_ic(D, np.asarray(net.coords["x"]))
-                x = ForwardSolver(net).initial_guess(th0, X0={"U": ic})
-                jax.block_until_ready(x)
-                print(f"  forward-solve start: initial state from {n_ic} points (t <= 0.02), "
-                      f"{time.time() - t_build:.1f} s", flush=True)
-            else:  # the scattered data interpolated onto the grid (nearest-neighbour outside their hull)
-                pts = np.c_[D["tq"], D["xq"]]
-                U0 = griddata(pts, D["uq"], (tg, xg), method="linear")
-                U0 = np.where(np.isnan(U0), griddata(pts, D["uq"], (tg, xg), method="nearest"), U0)
-                x = net._vec_to_flat({"U": U0}, th0)
-        else:
-            xp, Up, th0 = prev
-            U0 = states_on(prev_net, prev_x, np.asarray(net.t_nodes), np.asarray(net.coords["x"]))
-            x = net._vec_to_flat({"U": U0}, th0)
-        report = lambda p: errors(*[net._flat_to_vec(p)[1][k] for k in ("l1", "l2")])
-        def minimize(x):
-            if solver == "gauss-newton":
-                if profile:
-                    print(f"    [profile] stage {f}:", flush=True)
-                return levenberg_marquardt(net, x, max_iter=max_iter, tol=1e-10, report=report, verbose=False,
-                                           batch=32, profile=profile)
-            scale = np.ones(np.size(x))
-            if precond == "diag":
-                from simul_solve.gauss_newton import SparseJacobian
-                J = SparseJacobian(net, batch=32)(np.asarray(x))
-                col = np.sqrt(np.asarray(J.multiply(J).sum(axis=0)).ravel())
-                scale = 1.0 / np.maximum(col, 1e-8 * col.max())
-            sc = jnp.asarray(scale)
-            fun = jax.jit(lambda z: net.obj_func(z * sc))
-            z, h = lbfgs_history(fun, jnp.asarray(x) / sc, lbfgs_iter, 500, lambda z: report(z * sc), tol=1e-10,
-                                 time_limit=stage_time, memory=20, rel_tol=stage_tol)
-            print(f"    x{f}: {h[-1]['iter']} L-BFGS it in {h[-1]['time']:.0f} s "
-                  f"({1e3 * h[-1]['time'] / max(h[-1]['iter'], 1):.1f} ms/it), "
-                  f"lambda2 err {h[-1]['e2']:.3f}%", flush=True)
-            return z * sc, h
+    The first grid is uniform in x (factors[0]) at the data's 100 times. init 'forward' (default) starts it from a
+    forward solve: the initial state estimated from the earliest data (estimate_ic), integrated with the starting
+    parameters, so the states start smooth and consistent with the discretized equations; 'data' starts from the
+    scattered data interpolated onto the grid. The later uniform grids (factors[1:]) are followed by adapted ones:
+    adapt lists their node counts in x, placed where the previous solution is steep (adapt_share: the fraction of
+    nodes that follow the gradient); time_nodes, if given, is their number of time nodes, placed where the previous
+    solution leaves the largest physics residual between its collocation points.
+    weights: the physics weight of each uniform stage (the adapted ones keep the last).
+    solver 'gauss-newton' (sparse Levenberg-Marquardt) or 'lbfgs' (loss and gradient evaluations only). precond
+    'diag' rescales the unknowns for L-BFGS by the column norms of the Jacobian.
+    al_rounds > 0: after the last grid, that many augmented-Lagrangian rounds on it (Network.update_multipliers, then
+    minimize again), which enforce the discretized physics exactly.
+    tune_prior: after the last grid, choose the prior strengths by maximizing the Laplace evidence
+    (gauss_newton.Session.tune), refitting with warm starts on the same mesh.
+    Returns (history, field error, loss terms, (final network, solution))."""
+    from simul_solve import refine
 
-        def field_error(x):
-            return float(np.linalg.norm(states_on(net, x, D["t"], D["x"]) - D["U"]) / np.linalg.norm(D["U"]))
+    t_start = time.time()
+    hist = []
 
-        x, h = minimize(x)
-        if al_rounds and k_stage == len(stages) - 1:  # exact physics on the final grid
-            print(f"    penalty solution: field error {field_error(x):.3e}", flush=True)
-            for k in range(al_rounds):
-                c = net.update_multipliers(jnp.asarray(x))
-                x, h2 = minimize(x)
-                h = h + [dict(r, time=r["time"] + h[-1]["time"], iter=r["iter"] + h[-1]["iter"]) for r in h2[1:]] \
-                    if len(h2) > 1 else h
-                c_new = float(jnp.sqrt(sum(jnp.sum(v ** 2) for v in net.scaled_defects(jnp.asarray(x)).values())))
-                print(f"    AL round {k + 1}: physics residual {c:.2e} -> {c_new:.2e}, lambda1 {h[-1]['lambda1']:.6f}, "
-                      f"lambda2 {h[-1]['lambda2']:.7f} ({h[-1]['e2']:.3f}%), field error {field_error(x):.3e}",
-                      flush=True)
-        t_off += time.time() - t_build - h[-1]["time"]  # count the setup too
+    def report_for(net):
+        return lambda p: errors(*[net._flat_to_vec(p)[1][k] for k in ("l1", "l2")])
+
+    def minimize(net, x, label):
+        report = report_for(net)
+        if solver == "gauss-newton":
+            if profile:
+                print(f"    [profile] stage {label}:", flush=True)
+            return levenberg_marquardt(net, x, max_iter=max_iter, tol=1e-10, report=report, verbose=False,
+                                       batch=32, profile=profile)
+        scale = np.ones(np.size(x))
+        if precond == "diag":
+            from simul_solve.gauss_newton import SparseJacobian
+            J = SparseJacobian(net, batch=32)(np.asarray(x))
+            col = np.sqrt(np.asarray(J.multiply(J).sum(axis=0)).ravel())
+            scale = 1.0 / np.maximum(col, 1e-8 * col.max())
+        sc = jnp.asarray(scale)
+        fun = jax.jit(lambda z: net.obj_func(z * sc))
+        z, h = lbfgs_history(fun, jnp.asarray(x) / sc, lbfgs_iter, 500, lambda z: report(z * sc), tol=1e-10,
+                             time_limit=stage_time, memory=20, rel_tol=stage_tol)
+        print(f"    {label}: {h[-1]['iter']} L-BFGS it in {h[-1]['time']:.0f} s "
+              f"({1e3 * h[-1]['time'] / max(h[-1]['iter'], 1):.1f} ms/it), lambda2 err {h[-1]['e2']:.3f}%", flush=True)
+        return np.asarray(z * sc), h
+
+    def solve_stage(net, x, label):
+        """Minimize, and record the history against wall time since the start (setup included)."""
+        if label.startswith("a"):
+            dx, dt = np.diff(np.asarray(net.coords["x"])), np.diff(np.asarray(net.t_nodes))
+            print(f"  grid {label}: {dx.size + 1} x nodes, smallest cell {dx.min():.2e} (uniform {2 / dx.size:.2e}), "
+                  f"neighbour ratio <= {net.mesh.grid['x'].get('max_ratio', 1.0):.2f}; {dt.size + 1} times, steps "
+                  f"{dt.min():.4f}..{dt.max():.4f}", flush=True)
+        t_off = time.time() - t_start
+        it_off = hist[-1]["iter"] if hist else 0
+        x, h = minimize(net, x, label)
         for r in h[(1 if hist else 0):]:
-            hist.append(dict(r, time=r["time"] + t_off, iter=r["iter"] + it_off, nx_factor=f, p_weight=weight))
-        t_off, it_off = hist[-1]["time"], hist[-1]["iter"]
-        X, th = net._flat_to_vec(jnp.asarray(x))
-        prev = (np.asarray(net.coords["x"]), np.asarray(X["U"]), {k: float(v) for k, v in th.items()})
-        prev_net, prev_x = net, np.asarray(x)
-        print(f"  grid x{f} ({X['U'].shape[1]} nodes x {X['U'].shape[0]} times), p_weight {weight:.0e}: {h[-1]['iter']} it, total {hist[-1]['time']:.1f} s, "
-              f"lambda1 {hist[-1]['lambda1']:.6f} ({hist[-1]['e1']:.3f}%), lambda2 {hist[-1]['lambda2']:.7f} "
-              f"({hist[-1]['e2']:.3f}%)", flush=True)
+            hist.append(dict(r, time=r["time"] + t_off, iter=r["iter"] + it_off, nx_factor=label,
+                             p_weight=net.p_weight))
+        U = net.states["U"].grid_shape
+        print(f"  grid {label} ({U[1]} nodes x {U[0]} times), p_weight {net.p_weight:.0e}: {h[-1]['iter']} it, "
+              f"total {hist[-1]['time']:.1f} s, lambda1 {hist[-1]['lambda1']:.6f} ({hist[-1]['e1']:.3f}%), "
+              f"lambda2 {hist[-1]['lambda2']:.7f} ({hist[-1]['e2']:.3f}%)", flush=True)
+        return x, h
+
+    # first grid
+    build = lambda coords, p_weight=weights[-1]: build_colloc(D, noise, rough_sigma, coords, free_ends, p_weight)
+    t_data = np.linspace(D["t"][0], D["t"][-1], D["t"].size)
+    net = build({"t": t_data, "x": uniform_x(D, factors[0])}, weights[0])
+    th0 = {"l1": 0.0, "l2": np.exp(-6.0)}  # the PINN's starting guess
+    if init == "forward":
+        from simul_solve.forward import ForwardSolver
+        ic, n_ic = estimate_ic(D, np.asarray(net.coords["x"]))
+        x = ForwardSolver(net).initial_guess(th0, X0={"U": ic})
+        jax.block_until_ready(x)
+        print(f"  forward-solve start: initial state from {n_ic} points (t <= 0.02), {time.time() - t_start:.1f} s",
+              flush=True)
+    else:  # the scattered data interpolated onto the grid (nearest-neighbour outside their hull)
+        tg, xg = np.meshgrid(np.asarray(net.t_nodes), net.coords["x"], indexing="ij")
+        pts = np.c_[D["tq"], D["xq"]]
+        U0 = griddata(pts, D["uq"], (tg, xg), method="linear")
+        U0 = np.where(np.isnan(U0), griddata(pts, D["uq"], (tg, xg), method="nearest"), U0)
+        x = net._vec_to_flat({"U": U0}, th0)
+    x, _ = solve_stage(net, np.asarray(x), f"x{factors[0]}")
+
+    # later grids: uniform ones, then adapted ones
+    stages = [{"coords": {"x": uniform_x(D, f)}, "build": {"p_weight": w}} for f, w in zip(factors[1:], weights[1:])]
+    stages += [{"space": n, "time_nodes": time_nodes} for n in adapt]
+    labels = iter([f"x{f}" for f in factors[1:]] + [f"a{n}" for n in adapt])
+    net, x, _ = refine(build, net, x, stages, solve=lambda n, x0: solve_stage(n, x0, next(labels)),
+                       verbose=False, share=adapt_share)
+
+    if al_rounds:  # exact physics on the final grid
+        print(f"    penalty solution: field error {field_error(D, net, x):.3e}", flush=True)
+        for k in range(al_rounds):
+            c = net.update_multipliers(jnp.asarray(x))
+            x, h = solve_stage(net, x, f"AL{k + 1}")
+            c_new = float(jnp.sqrt(sum(jnp.sum(v ** 2) for v in net.scaled_defects(jnp.asarray(x)).values())))
+            print(f"    AL round {k + 1}: physics residual {c:.2e} -> {c_new:.2e}, field error "
+                  f"{field_error(D, net, x):.3e}", flush=True)
     if tune_prior:
         from simul_solve.gauss_newton import Session
         t_tune = time.time()
-        print(f"  prior strength by evidence (start sigma {rough_sigma:g}): field error {field_error(x):.3e}",
+        print(f"  prior strength by evidence (start sigma {rough_sigma:g}): field error {field_error(D, net, x):.3e}",
               flush=True)
         ses = Session(net)
-        x, th_hist = ses.tune(np.asarray(x), report=report, verbose=True, iterations=tune_iter)
+        x, th_hist = ses.tune(np.asarray(x), report=report_for(net), verbose=True, iterations=tune_iter)
         ses.close()
         last = th_hist[-1]
-        t_off = hist[-1]["time"] + time.time() - t_tune
-        hist.append(dict(last, time=t_off, iter=hist[-1]["iter"] + sum(r["refit_iterations"] for r in th_hist),
-                         nx_factor="evidence", p_weight=weights[-1]))
-        X, th = net._flat_to_vec(jnp.asarray(x))
-        prev = (np.asarray(net.coords["x"]), np.asarray(X["U"]), {k: float(v) for k, v in th.items()})
-        prev_net, prev_x = net, np.asarray(x)
+        hist.append(dict(last, time=time.time() - t_start,
+                         iter=hist[-1]["iter"] + sum(r["refit_iterations"] for r in th_hist),
+                         nx_factor="evidence", p_weight=net.p_weight))
         sig = {k: round(v["sigma_new"], 4) for k, v in last["states"].items()}
         sig.update({f"{k} ends": round(v["sigma_new"], 4) for k, v in (last.get("boundaries") or {}).items()})
         print(f"  evidence: sigma {sig} after {len(th_hist)} steps, {time.time() - t_tune:.1f} s, "
               f"lambda1 {last['lambda1']:.6f} ({last['e1']:.3f}%), lambda2 {last['lambda2']:.7f} ({last['e2']:.3f}%), "
-              f"field error {field_error(x):.3e}", flush=True)
-    np.save(os.path.join(HERE, "results", f"burgers_colloc_U_noise{noise:g}.npy"), prev[1])
-    U_grid = states_on(prev_net, prev_x, D["t"], D["x"])
+              f"field error {field_error(D, net, x):.3e}", flush=True)
+    X, _ = net._flat_to_vec(jnp.asarray(x))
+    np.save(os.path.join(HERE, "results", f"burgers_colloc_U_noise{noise:g}.npy"), np.asarray(X["U"]))
+    U_grid = net.evaluate(x, D["t"], {"x": D["x"]})["U"]
     np.save(os.path.join(HERE, "results", f"field_colloc_noise{noise:g}_seed{D['seed']}.npy"), U_grid)
     u_err = np.linalg.norm(U_grid - D["U"]) / np.linalg.norm(D["U"])
-    return hist, float(u_err), {k: float(v) for k, v in net.loss_terms(jnp.asarray(x)).items()}
+    return hist, float(u_err), {k: float(v) for k, v in net.loss_terms(jnp.asarray(x)).items()}, (net, x)
 
 
 # ------------------------------------------------------------------------------------------------------ PINN
@@ -328,7 +318,7 @@ def main():
         factors = [float(f) for f in a.factors.split(",")]
         factors = [int(f) if f == int(f) else f for f in factors]
         weights = [float(w) for w in a.weights.split(",")] if a.weights else [1e6] * len(factors)
-        hist, u_err, terms = run_colloc(D, a.noise, factors, weights, a.gn_iter, rough_sigma=a.rough_sigma,
+        hist, u_err, terms, _ = run_colloc(D, a.noise, factors, weights, a.gn_iter, rough_sigma=a.rough_sigma,
                                         solver=a.solver, precond=None if a.precond == "none" else a.precond,
                                         lbfgs_iter=a.lbfgs_iter, stage_time=a.stage_time, init=a.init,
                                         al_rounds=a.al_rounds, stage_tol=a.stage_tol,
